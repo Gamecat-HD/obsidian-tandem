@@ -282,15 +282,6 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn dates() {
-        assert_eq!(crate::backup::civil_from_days(0), (1970, 1, 1));
-        assert_eq!(crate::backup::civil_from_days(20759), (2026, 11, 2));
-    }
-}
-
 fn healthcheck(listen: &str) -> Result<()> {
     use std::io::{Read, Write};
     let addr = listen.replace("0.0.0.0", "127.0.0.1");
@@ -394,4 +385,13 @@ async fn serve(store: db::Store, data: PathBuf, listen: String) -> Result<()> {
     let _ = hub.store.lock().unwrap_or_else(|e| e.into_inner()).save_metrics_hour(&hub.metrics.current_hour());
     info!("beendet");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dates() {
+        assert_eq!(crate::backup::civil_from_days(0), (1970, 1, 1));
+        assert_eq!(crate::backup::civil_from_days(20759), (2026, 11, 2));
+    }
 }

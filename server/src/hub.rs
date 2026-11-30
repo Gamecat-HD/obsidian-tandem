@@ -147,11 +147,11 @@ impl Hub {
     }
 
     fn send(g: &Inner, to: ConnId, frame: Vec<u8>) {
-        if let Some(c) = g.conns.get(&to) {
-            if c.tx.try_send(Out::Frame(frame)).is_err() {
-                // Client kommt nicht hinterher (oder ist weg) → Verbindung schließen; er synchronisiert neu.
-                c.close.notify_one();
-            }
+        if let Some(c) = g.conns.get(&to)
+            && c.tx.try_send(Out::Frame(frame)).is_err()
+        {
+            // Client kommt nicht hinterher (oder ist weg) → Verbindung schließen; er synchronisiert neu.
+            c.close.notify_one();
         }
     }
 
@@ -171,7 +171,7 @@ impl Hub {
             if st.space_e2ee(space).map_err(|e| HubError::Internal(e.to_string()))?.is_some() {
                 // Nur Verwaltung (Abonnenten, Awareness) – Inhalte bleiben in der Datenbank.
                 let rows = st.update_count(name).map_err(|e| HubError::Internal(e.to_string()))?;
-                return Ok(Room { doc: None, e2ee: true, subs: HashSet::new(), aw: HashMap::new(), idle_since: None, rows, changed: false, captured: Arc::default() });
+                return Ok(Room { doc: None, e2ee: true, subs: HashSet::new(), aw: HashMap::new(), idle_since: Some(Instant::now()), rows, changed: false, captured: Arc::default() });
             }
         }
         let rows = self.store.lock().unwrap_or_else(|e| e.into_inner()).load_updates(name).map_err(|e| HubError::Internal(e.to_string()))?;
@@ -201,7 +201,7 @@ impl Hub {
         })
         .map_err(|e| HubError::Internal(e.to_string()))?;
         debug!(doc = name, rows = rows.len(), "Doc geladen");
-        Ok(Room { doc: Some(doc), e2ee: false, subs: HashSet::new(), aw: HashMap::new(), idle_since: None, rows: rows.len() as i64, changed: false, captured })
+        Ok(Room { doc: Some(doc), e2ee: false, subs: HashSet::new(), aw: HashMap::new(), idle_since: Some(Instant::now()), rows: rows.len() as i64, changed: false, captured })
     }
 
     /// SYNC-Frame eines Clients verarbeiten.
@@ -902,5 +902,124 @@ mod tests {
         assert!(close.notified().now_or_never().is_none(), "Platz im Kanal → offen lassen");
         h.send_to(c, vec![2]); // Kanal voll
         assert!(close.notified().now_or_never().is_some(), "Schließsignal darf nicht verloren gehen");
+    }
+
+    #[test]
+    fn awareness_removal_is_forwarded() {
+        let h = hub();
+        let (tx1, mut rx1) = mpsc::channel(100);
+        let (tx2, mut rx2) = mpsc::channel(100);
+        let spaces = HashMap::from([("sp".to_string(), "write".to_string())]);
+        let c1 = h.register(tx1, Default::default(), user(), "d1".into(), "t1".into(), spaces.clone(), Default::default());
+        let c2 = h.register(tx2, Default::default(), user(), "d2".into(), "t2".into(), spaces, Default::default());
+        h.on_sync(c1, "sp/x", codec::STEP1, &StateVector::default().encode_v1()).unwrap();
+        h.on_sync(c2, "sp/x", codec::STEP1, &StateVector::default().encode_v1()).unwrap();
+        frames(&mut rx1);
+        frames(&mut rx2);
+
+        // c1 meldet einen Zustand, dann entfernt er ihn (null) – c2 bekommt beides sofort weiter.
+        let aw_set = codec::encode_awareness(&[AwEntry { client: 1, clock: 1, state: "{\"a\":1}".into() }]);
+        let aw_null = codec::encode_awareness(&[AwEntry { client: 1, clock: 2, state: "null".into() }]);
+        h.on_awareness(c1, "sp/x", &aw_set).unwrap();
+        h.on_awareness(c1, "sp/x", &aw_null).unwrap();
+
+        let got = frames(&mut rx2);
+        assert_eq!(got.len(), 2, "Zustand und Entfernung werden sofort weitergereicht");
+        let mut r = codec::Reader::new(&got[0]);
+        assert_eq!(r.var_uint().unwrap(), codec::AWARENESS);
+        r.string().unwrap();
+        let e1 = codec::decode_awareness(r.bytes().unwrap()).unwrap();
+        assert_eq!(e1[0].state, "{\"a\":1}");
+        let mut r = codec::Reader::new(&got[1]);
+        assert_eq!(r.var_uint().unwrap(), codec::AWARENESS);
+        r.string().unwrap();
+        let e2 = codec::decode_awareness(r.bytes().unwrap()).unwrap();
+        assert_eq!(e2[0].state, "null", "Entfernung (null) erreicht den anderen Client");
+    }
+
+    #[test]
+    fn orphan_room_is_unloaded() {
+        let h = hub();
+        let (tx, _rx) = mpsc::channel(100);
+        let c = h.register(tx, Default::default(), user(), "d".into(), "t".into(), HashMap::from([("sp".to_string(), "write".to_string())]), Default::default());
+        // UPDATE ohne vorheriges Abo (STEP1): der Raum darf nicht dauerhaft im RAM bleiben.
+        let client = Doc::new();
+        let t = client.get_or_insert_text("content");
+        let u = {
+            let mut txn = client.transact_mut();
+            t.insert(&mut txn, 0, "x");
+            txn.encode_update_v1()
+        };
+        h.on_sync(c, "sp/x", codec::UPDATE, &u).unwrap();
+        assert_eq!(h.status()["rooms"], 1);
+        {
+            let mut g = h.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.rooms.get_mut("sp/x").unwrap().idle_since = Some(Instant::now() - Duration::from_secs(60));
+        }
+        h.janitor();
+        assert_eq!(h.status()["rooms"], 0, "verwaister Raum wird entladen");
+    }
+
+    /// Messung: wie lange dauert das Laden eines Docs mit vielen Updates, und wie viel bringt das Verdichten?
+    /// Läuft nur explizit (`cargo test -- --ignored`), weil es absichtlich 10 000 Updates erzeugt.
+    #[test]
+    #[ignore]
+    fn benchmark_update_storage() {
+        let mut st = Store::open(Path::new(":memory:")).unwrap();
+        st.add_user("a", "A", None).unwrap();
+        st.add_space("sp", "Sp").unwrap();
+        st.set_member("sp", "a", "write").unwrap();
+
+        // 10 000 kleine Updates (je ein Zeichen) wie beim Tippen erzeugen
+        let doc = Doc::new();
+        let text = doc.get_or_insert_text("content");
+        let mut updates = Vec::with_capacity(10_000);
+        for i in 0..10_000u32 {
+            let u = {
+                let mut txn = doc.transact_mut();
+                text.insert(&mut txn, i, "x");
+                txn.encode_update_v1()
+            };
+            updates.push(u);
+        }
+
+        // Unverdichtet in die Datenbank (wie ein Raum, der nie verdichtet würde)
+        let t0 = Instant::now();
+        for u in &updates {
+            st.append_update("sp", "sp/bench", u).unwrap();
+        }
+        let store_time = t0.elapsed();
+        let rows_before = st.update_count("sp/bench").unwrap();
+        let bytes_before: usize = st.load_updates("sp/bench").unwrap().iter().map(|r| r.len()).sum();
+
+        // Laden: Zeilen lesen + in ein Doc anwenden
+        let t0 = Instant::now();
+        let rows = st.load_updates("sp/bench").unwrap();
+        let read_before = t0.elapsed();
+        let t0 = Instant::now();
+        let loaded = Doc::new();
+        {
+            let mut txn = loaded.transact_mut();
+            for r in &rows {
+                txn.apply_update(Update::decode_v1(r).unwrap()).unwrap();
+            }
+        }
+        let apply_before = t0.elapsed();
+
+        // Verdichten (ein State statt aller Updates) und erneut laden
+        let state = loaded.transact().encode_state_as_update_v1(&StateVector::default());
+        st.compact("sp/bench", &state).unwrap();
+        let rows_after = st.update_count("sp/bench").unwrap();
+        let bytes_after: usize = st.load_updates("sp/bench").unwrap().iter().map(|r| r.len()).sum();
+        let t0 = Instant::now();
+        let rows2 = st.load_updates("sp/bench").unwrap();
+        let read_after = t0.elapsed();
+
+        println!("Unverdichtet: {rows_before} Zeilen, {bytes_before} Bytes, speichern {store_time:?}, lesen {read_before:?}, anwenden {apply_before:?}");
+        println!("Verdichtet:   {rows_after} Zeile, {bytes_after} Bytes, lesen {read_after:?}");
+        assert_eq!(rows_after, 1);
+        assert_eq!(rows2.len(), 1);
+        assert!(bytes_after < bytes_before, "Verdichten spart Speicher");
+        assert_eq!(loaded.transact().encode_state_as_update_v1(&StateVector::default()).len(), state.len());
     }
 }
