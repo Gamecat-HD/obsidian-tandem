@@ -855,10 +855,10 @@ async fn user_add(State(app): State<App>, h: HeaderMap, Json(req): Json<UserAdd>
     let c = ctx(&app, &h)?;
     let id = req.id.trim().to_lowercase();
     let name = clean_name(&req.name)?;
-    if let Some(col) = &req.color {
-        if !valid_color(col) {
-            return Err(bad("Farbe als #rrggbb"));
-        }
+    if let Some(col) = &req.color
+        && !valid_color(col)
+    {
+        return Err(bad("Farbe als #rrggbb"));
     }
     let u = {
         let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());

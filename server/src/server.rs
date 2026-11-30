@@ -220,12 +220,12 @@ async fn handle_socket(socket: WebSocket, app: App) {
         stats.bytes_in.fetch_add(data.len() as u64, Relaxed);
         app.hub.metrics.frame_in(data.len());
         let frame = codec::decode_client(&data);
-        if unbound {
-            if let Some(space) = frame.as_ref().ok().and_then(frame_space) {
-                match app.hub.bind_conn(id, space) {
-                    Ok(done) => unbound = !done,
-                    Err(e) => warn!(conn = id, "Gerät nicht an den Vault gebunden: {e:?}"),
-                }
+        if unbound
+            && let Some(space) = frame.as_ref().ok().and_then(frame_space)
+        {
+            match app.hub.bind_conn(id, space) {
+                Ok(done) => unbound = !done,
+                Err(e) => warn!(conn = id, "Gerät nicht an den Vault gebunden: {e:?}"),
             }
         }
         let res = match frame {

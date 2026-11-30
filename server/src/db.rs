@@ -55,6 +55,13 @@ pub struct Store {
     pub conn: Connection,
 }
 
+/// Zeile aus `tokens` für die Verwaltungsansicht: (Kennung, Nutzer, Gerät, Vault, erstellt, zuletzt, gesperrt).
+pub type TokenRow = (String, String, String, Option<String>, i64, Option<i64>, bool);
+/// Einrichtungscode: (Nutzer, Passwort-Hash, TOTP-Geheimnis, Fehlversuche).
+pub type AdminSetup = (String, Option<String>, Option<String>, i64);
+/// Passkey: (Kennung, Name, erstellt, zuletzt benutzt).
+pub type PasskeyRow = (String, String, i64, Option<i64>);
+
 const COLORS: &[&str] = &["#e5534b", "#3b82f6", "#22c55e", "#a855f7", "#f59e0b", "#14b8a6", "#ec4899", "#6366f1"];
 
 impl Store {
@@ -271,10 +278,10 @@ impl Store {
         if self.user(user)?.is_none() {
             bail!("Nutzer {user} nicht gefunden");
         }
-        if let Some(s) = space {
-            if self.role(s, user)?.is_none() {
-                bail!("{user} hat keinen Zugriff auf den Vault {s}");
-            }
+        if let Some(s) = space
+            && self.role(s, user)?.is_none()
+        {
+            bail!("{user} hat keinen Zugriff auf den Vault {s}");
         }
         let code = invite_code();
         self.conn.execute(
@@ -380,7 +387,7 @@ impl Store {
         Ok(hash.clone())
     }
 
-    pub fn tokens(&self) -> Result<Vec<(String, String, String, Option<String>, i64, Option<i64>, bool)>> {
+    pub fn tokens(&self) -> Result<Vec<TokenRow>> {
         let mut st = self.conn.prepare("SELECT substr(hash,1,12), user_id, device, space, created, last_seen, revoked FROM tokens ORDER BY created")?;
         let v = st
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_, i64>(6)? != 0)))?
@@ -619,7 +626,7 @@ impl Store {
     }
 
     /// Einrichtung: (user, pw_hash, totp_secret, tries) zu einem gültigen Code.
-    pub fn admin_setup(&self, code: &str) -> Result<Option<(String, Option<String>, Option<String>, i64)>> {
+    pub fn admin_setup(&self, code: &str) -> Result<Option<AdminSetup>> {
         if code.len() > 128 {
             return Ok(None);
         }
@@ -725,7 +732,7 @@ impl Store {
     }
 
     /// (id, name, created, last_used)
-    pub fn passkeys(&self, user: &str) -> Result<Vec<(String, String, i64, Option<i64>)>> {
+    pub fn passkeys(&self, user: &str) -> Result<Vec<PasskeyRow>> {
         let mut st = self.conn.prepare("SELECT id, name, created, last_used FROM admin_passkeys WHERE user_id = ?1 ORDER BY created")?;
         let v = st.query_map([user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
         Ok(v)

@@ -269,7 +269,7 @@ pub fn merge3(base: &str, ours: &str, cur: &str) -> Option<String> {
     }
     let _ = &b;
     let mut out = c.clone();
-    edits.sort_by(|x, y| y.0.cmp(&x.0));
+    edits.sort_by_key(|x| std::cmp::Reverse(x.0));
     for (at, del, ins) in edits {
         if at + del > out.len() {
             return None;

@@ -113,7 +113,7 @@ fn parse_auth_data<'a>(d: &'a [u8], rp: &Rp) -> Result<AuthData<'a>> {
     Ok(AuthData { flags, count: u32::from_be_bytes([d[33], d[34], d[35], d[36]]), rest: &d[37..] })
 }
 
-fn map_get<'a>(m: &'a [(Value, Value)], key: i64) -> Option<&'a Value> {
+fn map_get(m: &[(Value, Value)], key: i64) -> Option<&Value> {
     m.iter().find(|(k, _)| k.as_integer().map(i128::from) == Some(key as i128)).map(|(_, v)| v)
 }
 

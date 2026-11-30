@@ -16,6 +16,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use yrs::{Any, Doc};
 
+/// Änderung am Index eines Docs bei der Wiederherstellung: (docId, Patch oder Neuanlage, Sicherungs-Eintrag).
+type IndexOp<'a> = (String, Option<Vec<(&'static str, Any)>>, &'a Entry);
+
 pub fn dir(app: &App) -> PathBuf {
     app.blob_dir.parent().map(|p| p.join("backups")).unwrap_or_else(|| PathBuf::from("backups"))
 }
@@ -341,7 +344,7 @@ fn restore_sync(app: &App, conn: &rusqlite::Connection, req: &RestoreReq, by: &s
     let live_by_id: HashMap<&str, &Entry> = live.iter().map(|e| (e.id.as_str(), e)).collect();
     let selected_ids: HashSet<&str> = selected.iter().map(|e| e.id.as_str()).collect();
     let mut skipped = Vec::new();
-    let mut index_ops: Vec<(String, Option<Vec<(&'static str, Any)>>, &Entry)> = Vec::new(); // (id, Patch oder Neuanlage)
+    let mut index_ops: Vec<IndexOp> = Vec::new(); // (id, Patch oder Neuanlage)
     // In den Papierkorb (nur mit prune): heute lebende Dateien, die es in der Sicherung nicht gab.
     // Vorab bestimmen – sie zählen nicht als Belegung eines Pfads (sonst ginge die Fassung aus der Sicherung verloren).
     let backup_ids: HashSet<&str> = backup_entries.iter().map(|e| e.id.as_str()).collect();

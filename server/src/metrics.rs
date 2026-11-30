@@ -121,10 +121,10 @@ impl Metrics {
     pub fn update(&self, user: &str, space: &str, proc_us: Option<u64>) {
         self.live.updates.fetch_add(1, Relaxed);
         let mut w = self.win.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(us) = proc_us {
-            if w.proc.len() < 5000 {
-                w.proc.push(us.min(u32::MAX as u64) as u32);
-            }
+        if let Some(us) = proc_us
+            && w.proc.len() < 5000
+        {
+            w.proc.push(us.min(u32::MAX as u64) as u32);
         }
         *w.users.entry(user.to_string()).or_default() += 1;
         *w.spaces.entry(space.to_string()).or_default() += 1;
@@ -224,9 +224,7 @@ pub fn merge(a: &mut Point, b: &Point) {
     a.conns = a.conns.max(b.conns);
     a.rss_kib = a.rss_kib.max(b.rss_kib);
     // p50 gewichtet nach Updates (Näherung), p95/max als Maximum der Teilstücke
-    if a.updates > 0 {
-        a.proc_p50_us = (a.proc_p50_us * n_a + b.proc_p50_us * b.updates) / a.updates;
-    }
+    a.proc_p50_us = (a.proc_p50_us * n_a + b.proc_p50_us * b.updates).checked_div(a.updates).unwrap_or(0);
     a.proc_p95_us = a.proc_p95_us.max(b.proc_p95_us);
     a.proc_max_us = a.proc_max_us.max(b.proc_max_us);
     // Latenz gewichtet nach Zahl der gemessenen Minuten (ältere Stundenwerte ohne rtt_n zählen einfach)
