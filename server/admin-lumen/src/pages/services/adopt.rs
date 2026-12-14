@@ -52,7 +52,7 @@ pub async fn adopt_service(user: &Value) {
     }
     // `usersUi.open.delete(u.id)`
     crate::pages::users::ctx::set_open(&id, false);
-    // NEEDS: `state.users = null` — `state::invalidate_users()` in `src/state.rs` ergänzen und hier davor aufrufen.
+    crate::state::invalidate_users();
     toast(
         &format!("{who} ist jetzt eine Schnittstelle"),
         ToastKind::Ok,

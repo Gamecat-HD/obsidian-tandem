@@ -88,6 +88,14 @@ pub fn set_users(v: Vec<Value>) {
 pub fn set_spaces(v: Vec<Value>) {
     SPACES.with(|c| *c.borrow_mut() = Some(v));
 }
+/// Cache verwerfen (JS `state.users = null`); `load_users(true)` lädt neu.
+pub fn invalidate_users() {
+    USERS.with(|c| *c.borrow_mut() = None);
+}
+/// Cache verwerfen (JS `state.spaces = null`); `load_spaces(true)` lädt neu.
+pub fn invalidate_spaces() {
+    SPACES.with(|c| *c.borrow_mut() = None);
+}
 pub fn user_by_id(id: &str) -> Option<Value> {
     USERS.with(|c| {
         c.borrow()
