@@ -25,6 +25,10 @@ const NAV: [(&str, &str, &str); 8] = [
 
 /// Einstieg aus `lib.rs`.
 pub fn start() {
+    // Panics mit Meldung in die Konsole (sonst nur "unreachable").
+    std::panic::set_hook(Box::new(|info| {
+        web_sys::console::error_1(&format!("panic: {info}").into());
+    }));
     events::install();
 
     // Leerer Hash: wie `history.replaceState(... + '#/')` im JS, ohne Event.

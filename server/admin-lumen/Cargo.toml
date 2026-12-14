@@ -25,7 +25,7 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
-    "AbortController", "AbortSignal", "AddEventListenerOptions", "Blob", "BlobPropertyBag",
+    "AbortController", "AbortSignal", "console", "AddEventListenerOptions", "Blob", "BlobPropertyBag",
     "Clipboard", "CredentialsContainer", "CssStyleDeclaration", "DataTransfer", "Document",
     "DocumentFragment", "DomRect", "DomTokenList", "DragEvent", "Element", "Event", "EventTarget",
     "File", "FileList", "FocusEvent", "FocusOptions", "FormData", "Headers", "History",
