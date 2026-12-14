@@ -1,34 +1,123 @@
 //! Seitenrahmen und Lade-Muster (app.js 451-515, 1168-1182).
+use crate::core::dom;
+use crate::core::fmt;
 use crate::core::http::ApiError;
-use crate::core::task::BoxFut;
-use lumen::View;
+use crate::core::region::{alive, Alive, Region};
+use crate::core::task::{spawn, BoxFut};
+use crate::ui::btn::{Btn, BtnOpts, Kind};
+use lumen::{el, signal, Effect, Signal, View};
+use std::cell::Cell;
 use std::rc::Rc;
+use wasm_bindgen::JsCast;
+
+thread_local! {
+    static STAMP_TEXT: Signal<String> = signal(String::new());
+    static STAMP_TITLE: Signal<String> = signal(String::new());
+    static STAMP_CLASS: Signal<String> = signal("meta stamp".to_string());
+}
+
+fn stamp_text_sig() -> Signal<String> {
+    STAMP_TEXT.with(|s| s.clone())
+}
+fn stamp_title_sig() -> Signal<String> {
+    STAMP_TITLE.with(|s| s.clone())
+}
+fn stamp_class_sig() -> Signal<String> {
+    STAMP_CLASS.with(|s| s.clone())
+}
 
 /// `<div class="page"><div class="page-head"><h1>title</h1>
 /// <span class="meta stamp" aria-live="polite">{stamp}</span>{head_extra}</div>{body}</div>`;
 /// setzt `document.title` und leert den Stand-Stempel.
 pub fn page(title: &str, head_extra: Option<View>, body: View) -> View {
-    todo!()
+    stamp_text_sig().set(String::new());
+    stamp_title_sig().set(String::new());
+    stamp_class_sig().set("meta stamp".to_string());
+    dom::set_title(title);
+
+    let stamp = el("span")
+        .bound_attr("class", stamp_class_sig())
+        .attr("aria-live", "polite")
+        .bound_attr("title", stamp_title_sig())
+        .child(stamp_text_sig())
+        .build();
+    let head = el("div")
+        .class("page-head")
+        .child(el("h1").attr("tabindex", "-1").child(title).build())
+        .child(stamp)
+        .child_opt(head_extra)
+        .build();
+    el("div").class("page").child(head).child(body).build()
 }
 /// Stempel "Stand hh:mm" (ok) bzw. als veraltet markieren (Klasse `bad`).
 pub fn set_stamp(ok: bool) {
-    todo!()
+    if ok {
+        let now = dom::now_ms();
+        let hm = fmt::fmt_time(now);
+        let when = fmt::fmt_abs(now, true);
+        stamp_text_sig().set(format!("Stand {hm}"));
+        stamp_title_sig().set(format!(
+            "Daten geladen {when}. Die Seite aktualisiert sich nicht von selbst."
+        ));
+        stamp_class_sig().set("meta stamp".to_string());
+    } else if !stamp_text().is_empty() {
+        stamp_class_sig().set("meta stamp bad".to_string());
+    }
 }
 /// Aktueller Stempeltext ("" wenn keiner).
 pub fn stamp_text() -> String {
-    todo!()
+    STAMP_TEXT.with(|s| s.get_untracked())
 }
 /// `<div class="loading" role="status">` (Standard "Lade …").
 pub fn loading_el(text: Option<&str>) -> View {
-    todo!()
+    let msg = match text {
+        Some(t) if !t.is_empty() => t,
+        _ => "Lade …",
+    };
+    el("div")
+        .class("loading")
+        .attr("role", "status")
+        .child(msg)
+        .build()
 }
 /// `<div class="empty"><p>text</p>{extra}</div>`.
 pub fn empty_el(text: &str, extra: Option<View>) -> View {
-    todo!()
+    el("div")
+        .class("empty")
+        .child(el("p").child(text).build())
+        .child_opt(extra)
+        .build()
 }
 /// `<div class="load-error" role="alert">` mit "Erneut versuchen".
 pub fn error_el(text: &str, err: Option<&ApiError>, retry: Option<Rc<dyn Fn()>>) -> View {
-    todo!()
+    let msg = match err {
+        Some(e) if !e.message.is_empty() => format!("{text}: {}", e.message),
+        _ => text.to_string(),
+    };
+    let btn = retry.map(|retry| {
+        let btn = Btn::new("Erneut versuchen");
+        let click_btn = btn.clone();
+        btn.view_opts(
+            Kind::Tonal,
+            BtnOpts {
+                small: true,
+                ..Default::default()
+            },
+            move || {
+                let b = click_btn.clone();
+                let r = retry.clone();
+                spawn(async move {
+                    b.busy(None, async move { r(); }).await;
+                });
+            },
+        )
+    });
+    el("div")
+        .class("load-error")
+        .attr("role", "alert")
+        .child(el("span").child(msg).build())
+        .child_opt(btn)
+        .build()
 }
 
 /// Port von `loader()`: Kasten, dessen Inhalt `f` liefert. Erstes Laden
@@ -39,29 +128,168 @@ pub fn error_el(text: &str, err: Option<&ApiError>, retry: Option<Rc<dyn Fn()>>)
 pub struct Loader {
     pub(crate) inner: Rc<LoaderInner>,
 }
-pub(crate) struct LoaderInner {}
+pub(crate) struct LoaderInner {
+    what: String,
+    f: Rc<dyn Fn() -> BoxFut<Result<View, ApiError>>>,
+    seq: Cell<u64>,
+    loaded: Cell<bool>,
+    class_sig: Signal<String>,
+    busy_sig: Signal<String>,
+    /// Fehlerzeile über dem alten Inhalt (nur nach bereits geladenem Stand).
+    top: Region,
+    /// Ladeanzeige, Inhalt oder Erstfehler.
+    main: Region,
+    alive: Alive,
+}
 impl Loader {
     pub fn new(what: &str, f: impl Fn() -> BoxFut<Result<View, ApiError>> + 'static) -> Self {
-        todo!()
+        Self {
+            inner: Rc::new(LoaderInner {
+                what: what.to_string(),
+                f: Rc::new(f),
+                seq: Cell::new(0),
+                loaded: Cell::new(false),
+                class_sig: signal("box".to_string()),
+                busy_sig: signal("false".to_string()),
+                top: Region::new(),
+                main: Region::new(),
+                alive: alive(),
+            }),
+        }
     }
     /// Kasten `<div class="box">` für den Baum (einmal einsetzen).
     pub fn view(&self) -> View {
-        todo!()
+        // Hält den Loader am Leben, solange der Seiteninhalt besteht.
+        let keep = self.inner.clone();
+        Effect::new(move || {
+            let _keep = &keep;
+        });
+        el("div")
+            .bound_attr("class", self.inner.class_sig.clone())
+            .bound_attr("aria-busy", self.inner.busy_sig.clone())
+            .child(self.inner.top.view())
+            .child(self.inner.main.view())
+            .build()
     }
     /// Neu laden (fire and forget).
     pub fn reload(&self) {
-        todo!()
+        let (my, had) = self.inner.begin();
+        let inner = self.inner.clone();
+        spawn(async move {
+            execute_load(inner, my, had).await;
+        });
     }
     /// Neu laden und warten.
     pub async fn reload_async(&self) {
-        todo!()
+        let (my, had) = self.inner.begin();
+        let inner = self.inner.clone();
+        execute_load(inner, my, had).await;
     }
 }
+
+impl LoaderInner {
+    fn begin(self: &Rc<Self>) -> (u64, bool) {
+        let my = self.seq.get().wrapping_add(1);
+        self.seq.set(my);
+        let had = self.loaded.get();
+        self.busy_sig.set("true".to_string());
+        if had {
+            self.class_sig.set("box reloading".to_string());
+        } else {
+            self.class_sig.set("box".to_string());
+            self.top.clear();
+            self.main.set(|| loading_el(None));
+        }
+        (my, had)
+    }
+}
+
+fn retry_for(inner: &Rc<LoaderInner>) -> Rc<dyn Fn()> {
+    let weak = Rc::downgrade(inner);
+    Rc::new(move || {
+        if let Some(inner) = weak.upgrade() {
+            Loader { inner }.reload();
+        }
+    })
+}
+
+async fn execute_load(inner: Rc<LoaderInner>, my: u64, had: bool) {
+    if !inner.alive.get() {
+        return;
+    }
+    let fut = (inner.f)();
+    let res = fut.await;
+    if !inner.alive.get() || my != inner.seq.get() {
+        return;
+    }
+    match res {
+        Ok(content) => {
+            inner.main.set_view(content);
+            inner.top.clear();
+            inner.loaded.set(true);
+            set_stamp(true);
+        }
+        Err(err) => {
+            let retry = retry_for(&inner);
+            if had {
+                let s = stamp_text();
+                let msg = if s.is_empty() {
+                    "Aktualisieren fehlgeschlagen".to_string()
+                } else {
+                    format!("Aktualisieren fehlgeschlagen – angezeigt wird der {s}")
+                };
+                inner.top.set_view(error_el(&msg, Some(&err), Some(retry)));
+                set_stamp(false);
+            } else {
+                let msg = format!("{} konnte nicht geladen werden", inner.what);
+                inner.main.set_view(error_el(&msg, Some(&err), Some(retry)));
+            }
+        }
+    }
+    if my == inner.seq.get() {
+        inner.class_sig.set("box".to_string());
+        inner.busy_sig.set("false".to_string());
+    }
+}
+
 /// Knopf "Aktualisieren" (busy "Aktualisiere …").
 pub fn refresh_button(loader: &Loader) -> View {
-    todo!()
+    let btn = Btn::new("Aktualisieren");
+    let click_btn = btn.clone();
+    let l = loader.clone();
+    btn.view_opts(Kind::Tonal, BtnOpts::default(), move || {
+        let b = click_btn.clone();
+        let l = l.clone();
+        spawn(async move {
+            b.busy(Some("Aktualisiere …"), l.reload_async()).await;
+        });
+    })
 }
 /// Nach Neuaufbau Fokus auf `[data-key=key]` bzw. dessen erstes fokussierbares Kind.
 pub fn refocus(key: &str) -> bool {
-    todo!()
+    if key.is_empty() {
+        return false;
+    }
+    let found = dom::query_all("[data-key]")
+        .into_iter()
+        .find(|e| e.get_attribute("data-key").as_deref() == Some(key));
+    let Some(el) = found else { return false; };
+    let is_focusable = el
+        .matches("a[href], button, input, select, textarea, [tabindex]")
+        .unwrap_or(false);
+    let target = if is_focusable {
+        Some(el)
+    } else {
+        el.query_selector("a[href], button:not([disabled]), select, input")
+            .ok()
+            .flatten()
+    };
+    let Some(target) = target else { return false; };
+    match target.dyn_into::<web_sys::HtmlElement>() {
+        Ok(h) => {
+            dom::focus_el(&h, false);
+            true
+        }
+        Err(_) => false,
+    }
 }
