@@ -12,7 +12,6 @@ use crate::pages::overview::render::render_overview;
 use crate::state::{load_spaces, load_users};
 use crate::ui::page::{page, refresh_button, Loader};
 use lumen::{el, View};
-use serde_json::Value;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -29,8 +28,11 @@ pub fn view() -> View {
             // JS: Promise.all([api('overview', {quiet:true}),
             // api('stats?range=24h', {quiet:true}).catch(() => null),
             // loadUsers(true).catch(() => []), loadSpaces(true).catch(() => [])])
-            // In Rust nacheinander; Fehler werden wie im JS abgefedert.
-            let data = get_quiet("overview").await.unwrap_or(Value::Null);
+            // In Rust nacheinander. Nur 'overview' hat im JS kein .catch:
+            // dessen Fehler propagiert in den Loader-catch (Fehlerkarte
+            // mit „Erneut versuchen“), daher hier mit `?`. Die anderen
+            // Fehler werden wie im JS abgefedert (.ok() / interne Behandlung).
+            let data = get_quiet("overview").await?;
             let stats24 = get_quiet("stats?range=24h").await.ok();
             load_users(true).await;
             load_spaces(true).await;
