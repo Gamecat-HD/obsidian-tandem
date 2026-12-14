@@ -244,7 +244,13 @@ pub fn render_blob(ctx: &VaultCtx, e: &Value) {
             .class("dim")
             .class("small")
             .child(format!("{} · geändert ", fmt_bytes(size)))
-            .child(time_el(ts, TimeOpts::default()));
+            .child(time_el(
+                ts,
+                TimeOpts {
+                    rel: false,
+                    ..TimeOpts::default()
+                },
+            ));
         if !by.is_empty() {
             meta = meta.child(fragment(vec![
                 View::Text(" von ".to_string()),
@@ -306,7 +312,13 @@ pub fn render_ink(ctx: &VaultCtx, d: &Value) {
             .unwrap_or(Value::Null);
         let ts = entry.f("ts");
         let by = entry.s("by");
-        let mut changed = el("dd").child(time_el(ts, TimeOpts::default()));
+        let mut changed = el("dd").child(time_el(
+            ts,
+            TimeOpts {
+                rel: false,
+                ..TimeOpts::default()
+            },
+        ));
         if !by.is_empty() {
             changed = changed
                 .child(View::Text(" von ".to_string()))
