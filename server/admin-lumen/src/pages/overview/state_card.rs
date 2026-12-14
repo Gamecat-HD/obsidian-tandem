@@ -4,6 +4,7 @@ use super::ctx::OverviewCtx;
 use crate::core::fmt::{fmt_abs, fmt_bytes, fmt_duration, plural};
 use crate::core::http::enc;
 use crate::core::json::J;
+use crate::core::region::alive;
 use crate::core::task::spawn;
 use crate::shared::backup_state::backup_now;
 use crate::ui::btn::{Btn, BtnOpts, Kind};
@@ -47,8 +48,17 @@ fn backup_button(ctx: &OverviewCtx) -> View {
         move || {
             let btn = btn_click.clone();
             let ctx = ctx_click.clone();
+            let alive = alive();
             spawn(async move {
-                backup_now(&btn, Some(Box::new(move |_| ctx.reload()))).await;
+                backup_now(
+                    &btn,
+                    Some(Box::new(move |_| {
+                        if alive.get() {
+                            ctx.reload();
+                        }
+                    })),
+                )
+                .await;
             });
         },
     )
