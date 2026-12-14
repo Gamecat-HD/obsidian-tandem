@@ -6,7 +6,7 @@ use crate::core::region::{alive, effect, Alive, Region};
 use crate::core::task::{spawn, BoxFut};
 use crate::ui::btn::{Btn, BtnOpts, Kind};
 use lumen::{el, signal, Signal, View};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 
@@ -90,6 +90,22 @@ pub fn empty_el(text: &str, extra: Option<View>) -> View {
 }
 /// `<div class="load-error" role="alert">` mit "Erneut versuchen".
 pub fn error_el(text: &str, err: Option<&ApiError>, retry: Option<Rc<dyn Fn()>>) -> View {
+    let async_retry: Option<Rc<dyn Fn() -> BoxFut<()>>> = retry.map(|r| {
+        let f: Rc<dyn Fn() -> BoxFut<()>> = Rc::new(move || {
+            r();
+            Box::pin(async {})
+        });
+        f
+    });
+    error_el_async(text, err, async_retry)
+}
+/// Wie `error_el`, erwartet aber eine asynchrone Retry-Aktion und hält den
+/// Knopf bis zu deren Abschluss gesperrt (wie JS `busy(btn, retry)` mit `load`).
+pub fn error_el_async(
+    text: &str,
+    err: Option<&ApiError>,
+    retry: Option<Rc<dyn Fn() -> BoxFut<()>>>,
+) -> View {
     let msg = match err {
         Some(e) if !e.message.is_empty() => format!("{text}: {}", e.message),
         _ => text.to_string(),
@@ -107,7 +123,7 @@ pub fn error_el(text: &str, err: Option<&ApiError>, retry: Option<Rc<dyn Fn()>>)
                 let b = click_btn.clone();
                 let r = retry.clone();
                 spawn(async move {
-                    b.busy(None, async move { r(); }).await;
+                    b.busy(None, async move { r().await }).await;
                 });
             },
         )
@@ -139,7 +155,8 @@ pub(crate) struct LoaderInner {
     top: Region,
     /// Ladeanzeige, Inhalt oder Erstfehler.
     main: Region,
-    alive: Alive,
+    /// Erst in `view()` an den lebenden Seitenbereich gebunden.
+    alive: RefCell<Option<Alive>>,
 }
 impl Loader {
     pub fn new(what: &str, f: impl Fn() -> BoxFut<Result<View, ApiError>> + 'static) -> Self {
@@ -153,12 +170,14 @@ impl Loader {
                 busy_sig: signal("false".to_string()),
                 top: Region::new(),
                 main: Region::new(),
-                alive: alive(),
+                alive: RefCell::new(None),
             }),
         }
     }
     /// Kasten `<div class="box">` für den Baum (einmal einsetzen).
     pub fn view(&self) -> View {
+        // Alive-Token gehört dem Bereich, in den der Loader eingesetzt wird.
+        *self.inner.alive.borrow_mut() = Some(alive());
         // Hält den Loader am Leben, solange der Seiteninhalt besteht.
         let keep = self.inner.clone();
         effect(move || {
@@ -204,22 +223,34 @@ impl LoaderInner {
     }
 }
 
-fn retry_for(inner: &Rc<LoaderInner>) -> Rc<dyn Fn()> {
+fn retry_for(inner: &Rc<LoaderInner>) -> Rc<dyn Fn() -> BoxFut<()>> {
     let weak = Rc::downgrade(inner);
     Rc::new(move || {
-        if let Some(inner) = weak.upgrade() {
-            Loader { inner }.reload();
-        }
+        let weak = weak.clone();
+        Box::pin(async move {
+            if let Some(inner) = weak.upgrade() {
+                Loader { inner }.reload_async().await;
+            }
+        })
     })
 }
 
+fn is_alive(inner: &LoaderInner) -> bool {
+    inner
+        .alive
+        .borrow()
+        .as_ref()
+        .map(|a| a.get())
+        .unwrap_or(true)
+}
+
 async fn execute_load(inner: Rc<LoaderInner>, my: u64, had: bool) {
-    if !inner.alive.get() {
+    if !is_alive(&inner) {
         return;
     }
     let fut = (inner.f)();
     let res = fut.await;
-    if !inner.alive.get() || my != inner.seq.get() {
+    if !is_alive(&inner) || my != inner.seq.get() {
         return;
     }
     match res {
@@ -238,11 +269,11 @@ async fn execute_load(inner: Rc<LoaderInner>, my: u64, had: bool) {
                 } else {
                     format!("Aktualisieren fehlgeschlagen – angezeigt wird der {s}")
                 };
-                inner.top.set_view(error_el(&msg, Some(&err), Some(retry)));
+                inner.top.set_view(error_el_async(&msg, Some(&err), Some(retry)));
                 set_stamp(false);
             } else {
                 let msg = format!("{} konnte nicht geladen werden", inner.what);
-                inner.main.set_view(error_el(&msg, Some(&err), Some(retry)));
+                inner.main.set_view(error_el_async(&msg, Some(&err), Some(retry)));
             }
         }
     }
@@ -265,31 +296,61 @@ pub fn refresh_button(loader: &Loader) -> View {
         });
     })
 }
-/// Nach Neuaufbau Fokus auf `[data-key=key]` bzw. dessen erstes fokussierbares Kind.
+/// Nach Neuaufbau Fokus auf `[data-key=key]` innerhalb `#main` bzw. dessen
+/// erstes fokussierbares Kind; ohne Treffer Rückfall auf `#main h1`.
 pub fn refocus(key: &str) -> bool {
-    if key.is_empty() {
-        return false;
-    }
-    let found = dom::query_all("[data-key]")
-        .into_iter()
-        .find(|e| e.get_attribute("data-key").as_deref() == Some(key));
-    let Some(el) = found else { return false; };
-    let is_focusable = el
-        .matches("a[href], button, input, select, textarea, [tabindex]")
-        .unwrap_or(false);
-    let target = if is_focusable {
-        Some(el)
-    } else {
-        el.query_selector("a[href], button:not([disabled]), select, input")
-            .ok()
-            .flatten()
-    };
-    let Some(target) = target else { return false; };
-    match target.dyn_into::<web_sys::HtmlElement>() {
-        Ok(h) => {
-            dom::focus_el(&h, false);
-            true
+    refocus_in("#main", key, Some("#main h1"))
+}
+/// Wie `refocus`, aber mit wählbarem Rückfall-Selektor (z. B. `"#main h2"`).
+pub fn refocus_with_fallback(key: &str, fallback: Option<&str>) -> bool {
+    refocus_in("#main", key, fallback)
+}
+/// Wie JS `refocus(root, key, fallback)`: sucht `[data-key=key]` nur im
+/// Wurzelbereich, fokussiert das Element oder sein erstes fokussierbares Kind.
+/// Ohne Treffer wird `fallback` (CSS-Selektor im Dokument) mit
+/// `preventScroll` fokussiert; Rückgabe bleibt `false`.
+pub fn refocus_in(root_selector: &str, key: &str, fallback: Option<&str>) -> bool {
+    let mut found = None;
+    if !key.is_empty() {
+        if let Some(root) = dom::query(root_selector) {
+            if let Ok(list) = root.query_selector_all("[data-key]") {
+                for i in 0..list.length() {
+                    if let Some(node) = list.item(i) {
+                        if let Ok(el) = node.dyn_into::<web_sys::Element>() {
+                            if el.get_attribute("data-key").as_deref() == Some(key) {
+                                found = Some(el);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        Err(_) => false,
     }
+    if let Some(el) = found {
+        let is_focusable = el
+            .matches("a[href], button, input, select, textarea, [tabindex]")
+            .unwrap_or(false);
+        let target = if is_focusable {
+            Some(el)
+        } else {
+            el.query_selector("a[href], button:not([disabled]), select, input")
+                .ok()
+                .flatten()
+        };
+        if let Some(target) = target {
+            if let Ok(h) = target.dyn_into::<web_sys::HtmlElement>() {
+                dom::focus_el(&h, false);
+                return true;
+            }
+        }
+    }
+    if let Some(sel) = fallback {
+        if let Some(el) = dom::query(sel) {
+            if let Ok(h) = el.dyn_into::<web_sys::HtmlElement>() {
+                dom::focus_el(&h, true);
+            }
+        }
+    }
+    false
 }
