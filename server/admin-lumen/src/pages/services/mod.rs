@@ -60,6 +60,8 @@ pub fn view(focus: Option<String>) -> View {
             let ctx_slot = ctx_slot.clone();
             Box::pin(async move {
                 let (resp, spaces) = ParallelLoad::new().await;
+                // JS `loadSpaces()` ohne catch: Fehler an den Loader reichen.
+                let spaces = spaces?;
                 let mut services = list(&resp?);
                 ctx::sort_services(&mut services);
                 // Listen ablegen, bevor die Zeilen den Kontext lesen.
@@ -182,19 +184,20 @@ fn focus_entry(id: &str) {
 }
 
 /// Beide Lade-Anfragen parallel wie `Promise.all` (app.js 2087):
-/// `GET services` leise und die Vaults frisch (`loadSpaces()` ohne Cache).
+/// `GET services` leise und die Vaults frisch (`loadSpaces()` ohne Cache,
+/// Fehler weiterreichen wie im JS).
 struct ParallelLoad {
     services: Option<Pin<Box<dyn Future<Output = Result<Value, ApiError>> + 'static>>>,
-    spaces: Option<Pin<Box<dyn Future<Output = Vec<Value>> + 'static>>>,
+    spaces: Option<Pin<Box<dyn Future<Output = Result<Vec<Value>, ApiError>> + 'static>>>,
     services_res: Option<Result<Value, ApiError>>,
-    spaces_res: Option<Vec<Value>>,
+    spaces_res: Option<Result<Vec<Value>, ApiError>>,
 }
 
 impl ParallelLoad {
     fn new() -> Self {
         Self {
             services: Some(Box::pin(get_quiet("services"))),
-            spaces: Some(Box::pin(crate::state::load_spaces(false))),
+            spaces: Some(Box::pin(crate::state::try_load_spaces(false))),
             services_res: None,
             spaces_res: None,
         }
@@ -202,7 +205,7 @@ impl ParallelLoad {
 }
 
 impl Future for ParallelLoad {
-    type Output = (Result<Value, ApiError>, Vec<Value>);
+    type Output = (Result<Value, ApiError>, Result<Vec<Value>, ApiError>);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let res = match self.services.as_mut() {
