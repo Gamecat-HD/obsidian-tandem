@@ -2,10 +2,10 @@
 use crate::core::dom;
 use crate::core::fmt;
 use crate::core::http::ApiError;
-use crate::core::region::{alive, Alive, Region};
+use crate::core::region::{alive, effect, Alive, Region};
 use crate::core::task::{spawn, BoxFut};
 use crate::ui::btn::{Btn, BtnOpts, Kind};
-use lumen::{el, signal, Effect, Signal, View};
+use lumen::{el, signal, Signal, View};
 use std::cell::Cell;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
@@ -161,7 +161,7 @@ impl Loader {
     pub fn view(&self) -> View {
         // Hält den Loader am Leben, solange der Seiteninhalt besteht.
         let keep = self.inner.clone();
-        Effect::new(move || {
+        effect(move || {
             let _keep = &keep;
         });
         el("div")

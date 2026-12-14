@@ -7,7 +7,7 @@ use crate::core::dom;
 use crate::core::events::{self, Ev, On};
 use crate::core::json::J;
 use crate::core::region;
-use lumen::{el, fragment, Computed, Effect, View};
+use lumen::{el, fragment, Computed, View};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::HtmlInputElement;
 
@@ -181,7 +181,7 @@ fn who_link() -> View {
 /// (Teil von `setNav`, app.js 1122).
 fn scroll_active_into_view() {
     let active = crate::router::active_nav();
-    let eff = Effect::new(move || {
+    region::effect(move || {
         let name = active.get();
         if name.is_empty() {
             return;
@@ -203,7 +203,6 @@ fn scroll_active_into_view() {
         opts.set_inline(web_sys::ScrollLogicalPosition::Nearest);
         link.scroll_into_view_with_scroll_into_view_options(&opts);
     });
-    std::mem::forget(eff);
 }
 
 /// Klasse `overflowing` setzen, solange die Navigation überläuft
