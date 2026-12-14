@@ -1,0 +1,11 @@
+/* Tandem Admin – Lücken aus dem Port (CSS-INT2, Klassen-Abdeckung Rust -> CSS).
+   Nur Klassen, die weder in 00–70 noch in Lumens MATERIAL_CSS eine Regel haben
+   und die der Port neu eingeführt hat. Alles andere (reine Marker aus dem
+   JS-Original) steht nur im Bericht .swarm/reports/CSS-INT2.md. */
+
+/* Loader-Hülle (ui/page.rs, LoaderInner.class_sig "box"/"box reloading"):
+   neu gegenüber JS (dort trug die vorhandene Box ihre eigenen Klassen).
+   Reiner Container ohne eigene Fläche/Farbe; das Abdunkeln beim Nachladen
+   kommt aus 20-blocks (.reloading > :not(.load-error)). min-width: 0 wie bei
+   .file-pane/.ell, damit lange Inhalte in Flex-Zeilen nicht überstehen. */
+.box { min-width: 0; }
