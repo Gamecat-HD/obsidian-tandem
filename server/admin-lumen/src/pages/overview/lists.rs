@@ -196,7 +196,7 @@ pub fn recent_card(ctx: &OverviewCtx) -> View {
                             r.f("updated"),
                             TimeOpts {
                                 with_sec: false,
-                                rel: false,
+                                rel: true,
                             },
                         ))
                         .build();
