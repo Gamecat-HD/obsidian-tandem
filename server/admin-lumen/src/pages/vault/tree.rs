@@ -7,19 +7,20 @@ use crate::core::fmt::plural;
 use crate::core::http::{download_url, enc};
 use crate::core::json::J;
 use crate::core::region::Region;
-use crate::core::task::spawn;
+use crate::core::task::{spawn, BoxFut};
 use crate::core::util::{basename, collate, dirname, display_name, ext_of, strip_ext};
-use crate::pages::vault::ctx::{DocRef, VaultCtx, TREE_SCROLL_ID};
+use crate::pages::vault::ctx::{DocRef, VaultCtx, DRAWER_BTN_ID, TREE_SCROLL_ID};
 use crate::pages::vault::{actions, history, load, search, upload, util};
 use crate::router::navigate;
-use crate::ui::menu::{menu_button, MenuBtnOpts, MenuItem};
-use crate::ui::page::{empty_el, error_el, loading_el};
+use crate::ui::btn::{Btn, BtnOpts, Kind};
+use crate::ui::menu::{show_menu, MenuItem};
+use crate::ui::page::{empty_el, error_el_async, loading_el};
 use lumen::{el, signal, View};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
-use web_sys::{HtmlElement, ScrollIntoViewOptions, ScrollLogicalPosition};
+use web_sys::{Element, HtmlElement, Node, ScrollIntoViewOptions, ScrollLogicalPosition};
 
 /// Wurzel-/Ordnerknoten des Baums (`buildTree`).
 #[derive(Clone, Default)]
@@ -78,13 +79,13 @@ pub fn render_tree(ctx: &VaultCtx) {
     ctx.tree_scroll.set(|| {
         if let Some(err) = ctx.files_error.borrow().clone() {
             let retry_ctx = ctx.clone();
-            let retry: Rc<dyn Fn()> = Rc::new(move || {
+            let retry: Rc<dyn Fn() -> BoxFut<()>> = Rc::new(move || {
                 let c = retry_ctx.clone();
-                spawn(async move {
+                Box::pin(async move {
                     load::reload(&c).await;
-                });
+                })
             });
-            return error_el(
+            return error_el_async(
                 "Dateien konnten nicht geladen werden",
                 Some(&err),
                 Some(retry),
@@ -272,7 +273,23 @@ pub fn render_node(ctx: &VaultCtx, node: &TreeNode, online_count: &HashMap<Strin
             a = a.attr("aria-current", "page");
         }
         let click_ctx = ctx.clone();
-        a = a.onclick(move || click_ctx.set_drawer_open(false));
+        a = a.onclick(move || {
+            // Drawer schließen wie `toggleDrawer(false)`: Fokus zurück zum Knopf.
+            let was = click_ctx.drawer_open.get_untracked();
+            click_ctx.set_drawer_open(false);
+            if was && util::narrow() {
+                let tree_id = format!("tree-{}", click_ctx.space);
+                if let Some(tree) = dom::by_id(&tree_id) {
+                    if let Some(active) = dom::active_element() {
+                        let tree_node: &Node = tree.unchecked_ref();
+                        let active_node: &Node = active.unchecked_ref();
+                        if tree_node.contains(Some(active_node)) {
+                            let _ = dom::focus(DRAWER_BTN_ID);
+                        }
+                    }
+                }
+            }
+        });
         a = a
             .child(
                 el("span")
@@ -468,13 +485,28 @@ pub fn folder_menu(ctx: &VaultCtx, path: &str) -> Vec<MenuItem> {
 
 /// `moreFor(label, items)` (app.js 3092-3097): „…“-Knopf mit dynamischem Menü.
 pub fn more_for(label: &str, items: Rc<dyn Fn() -> Vec<MenuItem>>) -> View {
-    menu_button(
-        label,
-        move || items(),
-        MenuBtnOpts {
+    // Wie JS `moreFor`: `btn ghost icon sm more`, tabindex=-1, kein title.
+    let btn = Btn::new("…");
+    let btn_id = btn.id.clone();
+    btn.view_opts(
+        Kind::Text,
+        BtnOpts {
             small: true,
-            title: None,
-            text: Some("…".to_string()),
+            icon: true,
+            class: Some("more".to_string()),
+            aria_label: Some(label.to_string()),
+            attrs: vec![
+                ("tabindex".to_string(), "-1".to_string()),
+                ("aria-haspopup".to_string(), "menu".to_string()),
+                ("aria-expanded".to_string(), "false".to_string()),
+            ],
+            ..BtnOpts::default()
+        },
+        move || {
+            if let Some(anchor) = dom::by_id(&btn_id) {
+                let anchor: Element = anchor.into();
+                show_menu(&anchor, items(), None);
+            }
         },
     )
 }
