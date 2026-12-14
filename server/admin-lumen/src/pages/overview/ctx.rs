@@ -2,6 +2,7 @@
 //! Haelt die beiden API-Antworten und die Neu-Lade-Aktion des Loaders;
 //! alle Geschwister-Dateien bauen ausschlieszlich hierauf auf.
 use crate::core::json::J;
+use crate::core::task::{spawn, BoxFut};
 use crate::shared::backup_state::{backup_health, BackupHealth};
 use serde_json::Value;
 use std::rc::Rc;
@@ -22,27 +23,43 @@ pub struct OverviewCtx {
     /// Roh-Antwort von `GET stats?range=24h` oder `None` bei Fehler.
     pub stats24: Option<Value>,
     /// Neu laden (entspricht dem `reload`-Parameter von `renderOverview`):
-    /// loest einen erneuten Durchlauf des Loaders aus.
-    pub reload: Rc<dyn Fn()>,
+    /// loest einen erneuten Durchlauf des Loaders aus und ist abwartbar
+    /// (fuer `await onDone(b)` in app.js 1288).
+    pub reload: Rc<dyn Fn() -> BoxFut<()>>,
+    /// Einmal beim Bau berechnete Laufzeit (wie `up` in `renderOverview`,
+    /// app.js 1322) — gemeinsame Quelle fuer Zustands- und Server-Karte.
+    uptime: Option<f64>,
 }
 
 impl OverviewCtx {
-    pub fn new(data: Value, stats24: Option<Value>, reload: Rc<dyn Fn()>) -> Self {
+    pub fn new(data: Value, stats24: Option<Value>, reload: Rc<dyn Fn() -> BoxFut<()>>) -> Self {
         let data = if data.is_null() {
             serde_json::json!({})
         } else {
             data
         };
+        let started = data.f("startedAt");
+        let uptime = if !started.is_finite() || started == 0.0 {
+            None
+        } else {
+            Some(now_secs() - started)
+        };
         OverviewCtx {
             data,
             stats24,
             reload,
+            uptime,
         }
     }
 
-    /// Neu-Lade-Aktion ausloesen (wie `reload()` im JS).
+    /// Neu-Lade-Aktion ausloesen (fire and forget, bestehende Aufrufer).
     pub fn reload(&self) {
-        (self.reload)();
+        spawn((self.reload)());
+    }
+
+    /// Neu-Lade-Aktion ausloesen und abwarten.
+    pub async fn reload_async(&self) {
+        (self.reload)().await;
     }
 
     /// `d.online` als Liste (sonst leer) — `Array.isArray(d.online) ? .. : []`.
@@ -84,11 +101,7 @@ impl OverviewCtx {
     /// Laufzeit in Sekunden oder `None` (wie `up` in `renderOverview`:
     /// nur bei gesetztem `startedAt`).
     pub fn uptime_secs(&self) -> Option<f64> {
-        let started = self.started_at();
-        if !started.is_finite() || started == 0.0 {
-            return None;
-        }
-        Some(now_secs() - started)
+        self.uptime
     }
 
     /// Arbeitsspeicher in Bytes aus `d.rssKib * 1024`; `None`, wenn `rssKib` fehlt.

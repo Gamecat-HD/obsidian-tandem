@@ -39,12 +39,15 @@ pub fn view() -> View {
 
             // Loader aus dem Slot klonen (kurzer Borrow, kein await darunter).
             let loaded = slot.borrow().clone();
-            let reload: Rc<dyn Fn()> = match loaded {
+            let reload: Rc<dyn Fn() -> BoxFut<()>> = match loaded {
                 Some(loader) => {
                     let l = loader.clone();
-                    Rc::new(move || l.reload())
+                    Rc::new(move || {
+                        let l = l.clone();
+                        Box::pin(async move { l.reload_async().await })
+                    })
                 }
-                None => Rc::new(|| {}),
+                None => Rc::new(|| Box::pin(async {})),
             };
 
             let ctx = OverviewCtx::new(data, stats24, reload);
