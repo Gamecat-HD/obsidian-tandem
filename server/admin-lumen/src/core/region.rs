@@ -3,21 +3,34 @@
 //! alten Knoten samt Bindungen. Zusätzlich räumt `Region` auf, was die App
 //! selbst angelegt hat (Lumen-`Scope`, Cleanup-Liste mit Event-Handlern,
 //! Timern, inneren Regionen, `Alive`-Tokens).
+//!
+//! Async-Seiten bauen ihren Inhalt über `owner()` + `in_owner(&owner, fut)`
+//! (jeder Poll läuft im Rahmen und Lumen-Scope des Owners) und setzen ihn mit
+//! `Region::set_owned(owner, view)` ein. `OwnerHandle` aus
+//! `current_owner_handle()` trägt denselben Rahmen/Scope in spätere Callbacks
+//! (z. B. `dom::defer` oder Timer), damit dort angelegte Listener und Effekte
+//! dem Inhalt gehören und mit ihm entsorgt werden.
 use lumen::{each_signal, signal, Effect, Signal, View};
 use lumen_core::Scope;
 use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::rc::{Rc, Weak};
 
 type Cleanup = Box<dyn FnOnce()>;
 type Frame = Rc<RefCell<Vec<Cleanup>>>;
 
+struct StackFrame {
+    frame: Frame,
+    scope: Option<Scope>,
+}
+
 thread_local! {
     // Stapel der laufenden Cleanup-Rahmen (innerster zuletzt).
-    static FRAMES: RefCell<Vec<Frame>> = RefCell::new(Vec::new());
+    static FRAMES: RefCell<Vec<StackFrame>> = RefCell::new(Vec::new());
 }
 
 fn current_frame() -> Option<Frame> {
-    FRAMES.with(|s| s.borrow().last().cloned())
+    FRAMES.with(|s| s.borrow().last().map(|e| e.frame.clone()))
 }
 
 /// Hält einen Rahmen auf dem Stapel und nimmt ihn bei Drop wieder ab.
@@ -25,7 +38,18 @@ struct FrameGuard;
 
 impl FrameGuard {
     fn push(frame: Frame) -> Self {
-        FRAMES.with(|s| s.borrow_mut().push(frame));
+        FRAMES.with(|s| {
+            s.borrow_mut().push(StackFrame { frame, scope: None });
+        });
+        FrameGuard
+    }
+    fn push_scoped(frame: Frame, scope: Scope) -> Self {
+        FRAMES.with(|s| {
+            s.borrow_mut().push(StackFrame {
+                frame,
+                scope: Some(scope),
+            });
+        });
         FrameGuard
     }
 }
@@ -48,7 +72,7 @@ fn run_cleanups(frame: Frame) {
     }
     // Cleanups laufen ohne umgebenden Rahmen, damit sie nicht versehentlich
     // an den noch aktiven äußeren Inhalt andocken.
-    struct Restore(Vec<Frame>);
+    struct Restore(Vec<StackFrame>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let saved = std::mem::take(&mut self.0);
@@ -59,6 +83,104 @@ fn run_cleanups(frame: Frame) {
     let _restore = Restore(saved);
     for f in list.into_iter().rev() {
         f();
+    }
+}
+
+/// Vorbereiteter Besitzer für asynchron gebaute Inhalte: eigener Lumen-Scope
+/// und Cleanup-Rahmen. Wird er nicht per `Region::set_owned` übernommen oder
+/// mit `discard` verworfen, räumt `Drop` auf.
+pub struct Owner {
+    scope: Scope,
+    frame: Frame,
+    consumed: Cell<bool>,
+}
+
+/// Neuer leerer Besitzer (frischer Scope, frischer Cleanup-Rahmen).
+pub fn owner() -> Owner {
+    Owner {
+        scope: Scope::new(),
+        frame: Rc::new(RefCell::new(Vec::new())),
+        consumed: Cell::new(false),
+    }
+}
+
+impl Owner {
+    /// Führt `f` mit diesem Rahmen auf dem FRAMES-Stapel und innerhalb
+    /// `self.scope.run(..)` aus.
+    pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.scope.run(|| {
+            let _guard = FrameGuard::push_scoped(self.frame.clone(), self.scope.clone());
+            f()
+        })
+    }
+    fn dispose(&self) {
+        if !self.consumed.replace(true) {
+            self.scope.dispose();
+            run_cleanups(self.frame.clone());
+        }
+    }
+    /// Besitzer samt Inhalt entsorgen (Scope und Cleanups).
+    pub fn discard(self) {
+        self.dispose();
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
+/// Führt jeden Poll von `fut` im Rahmen/Scope von `owner` aus. So gehören alle
+/// synchronen Teile des Futures (Views, `show`, `effect`, `on_cleanup`,
+/// `alive()`, `Region::new`, Lumen-Effekte) dem Besitzer.
+pub fn in_owner<F: Future>(owner: &Owner, fut: F) -> impl Future<Output = F::Output> {
+    let scope = owner.scope.clone();
+    let frame = owner.frame.clone();
+    let mut inner = Box::pin(fut);
+    std::future::poll_fn(move |cx| {
+        scope.run(|| {
+            let _guard = FrameGuard::push_scoped(frame.clone(), scope.clone());
+            inner.as_mut().poll(cx)
+        })
+    })
+}
+
+/// Handle auf den aktuellen Inhalts-Owner (Scope und Cleanup-Rahmen) für
+/// spätere Callbacks. `run` führt den Callback nur aus, solange der Inhalt
+/// noch lebt.
+#[derive(Clone)]
+pub struct OwnerHandle {
+    frame: Frame,
+    scope: Option<Scope>,
+}
+
+/// Handle für den aktuell laufenden Cleanup-Rahmen; `None` außerhalb eines
+/// Inhalts (z. B. App-Wurzel).
+pub fn current_owner_handle() -> Option<OwnerHandle> {
+    FRAMES.with(|s| {
+        s.borrow().last().map(|e| OwnerHandle {
+            frame: e.frame.clone(),
+            scope: e.scope.clone(),
+        })
+    })
+}
+
+impl OwnerHandle {
+    /// Führt `f` im gemerkten Scope/Rahmen aus; `None`, wenn der Inhalt
+    /// bereits entsorgt ist.
+    pub fn run<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        if let Some(scope) = &self.scope {
+            if scope.is_disposed() {
+                return None;
+            }
+            return Some(scope.run(|| {
+                let _guard = FrameGuard::push_scoped(self.frame.clone(), scope.clone());
+                f()
+            }));
+        }
+        let _guard = FrameGuard::push(self.frame.clone());
+        Some(f())
     }
 }
 
@@ -146,7 +268,7 @@ impl Region {
         // gilt nur für build; fremde, durch das Signal ausgelöste Effekte
         // sollen nicht am neuen Inhalt andocken.
         let view = scope.run(|| {
-            let guard = FrameGuard::push(frame.clone());
+            let guard = FrameGuard::push_scoped(frame.clone(), scope.clone());
             let view = build();
             drop(guard);
             view
@@ -186,6 +308,37 @@ impl Region {
         // Inhalt steht bereits im Slot, falls ein Cleanup erneut `set` ruft.
         for c in displaced.into_iter().chain(old.into_iter()) {
             run_cleanups(c.cleanups);
+        }
+    }
+    /// Wie `set`, übernimmt aber Scope und Cleanup-Rahmen aus einem bereits
+    /// gebauten [`Owner`] statt neue anzulegen.
+    pub fn set_owned(&self, owner: Owner, view: View) {
+        let old = self.inner.content.borrow_mut().take();
+        self.next_generation();
+        let scope = owner.scope.clone();
+        let frame = owner.frame.clone();
+        owner.consumed.set(true);
+        let key = format!("r-{}", self.inner.next_key.get());
+        self.inner.next_key.set(self.inner.next_key.get() + 1);
+        // Alten Scope vor dem Signal-Set entsorgen, damit keine alten
+        // Bindungs-Effekte mehr laufen, während neue Zeilen bauen.
+        if let Some(c) = &old {
+            c.scope.dispose();
+        }
+        let signal_scope = scope.clone();
+        *self.inner.content.borrow_mut() = Some(Content {
+            scope,
+            cleanups: frame,
+        });
+        let gen_before_signal = self.inner.generation.get();
+        signal_scope.run(|| {
+            self.inner.items.set_always(vec![(key, view)]);
+        });
+        // Wie in `set`: Ein Effekt während des Signal-Sets kann den Slot
+        // bereits regulär übernommen und unseren Inhalt entsorgt haben.
+        let _reentrant_signal = self.inner.generation.get() != gen_before_signal;
+        if let Some(old) = old {
+            run_cleanups(old.cleanups);
         }
     }
     /// Kurzform für `set(|| v)`.
@@ -689,5 +842,97 @@ mod tests {
         let first_set_token = tokens.borrow().last().cloned().expect("Effekt lief");
         region.set(|| View::Text("b".into()));
         assert!(first_set_token.get());
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, Wake, Waker};
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: std::sync::Arc<Self>) {}
+        }
+        let waker = Waker::from(std::sync::Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = Box::pin(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => {}
+            }
+        }
+    }
+
+    #[test]
+    fn in_owner_cleanup_erst_nach_set_owned_und_ersetzen() {
+        let region = Region::new();
+        let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let owner = owner();
+        let view = {
+            let log = log.clone();
+            block_on(in_owner(&owner, async move {
+                log.borrow_mut().push("build");
+                let l = log.clone();
+                on_cleanup(move || l.borrow_mut().push("cleanup"));
+                View::Text("x".into())
+            }))
+        };
+        assert_eq!(&*log.borrow(), &["build"]);
+        region.set_owned(owner, view);
+        assert_eq!(&*log.borrow(), &["build"]);
+        assert_eq!(region.inner.items.get_untracked().len(), 1);
+        region.set(|| View::Text("y".into()));
+        assert_eq!(&*log.borrow(), &["build", "cleanup"]);
+    }
+
+    #[test]
+    fn owner_discard_fuehrt_cleanups_aus() {
+        let ran = Rc::new(Cell::new(false));
+        let owner = owner();
+        owner.run(|| {
+            let r = ran.clone();
+            on_cleanup(move || r.set(true));
+        });
+        assert!(!ran.get());
+        owner.discard();
+        assert!(ran.get());
+    }
+
+    #[test]
+    fn owner_drop_ohne_uebergabe_raeumt_auf() {
+        let ran = Rc::new(Cell::new(false));
+        {
+            let owner = owner();
+            owner.run(|| {
+                let r = ran.clone();
+                on_cleanup(move || r.set(true));
+            });
+        }
+        assert!(ran.get());
+    }
+
+    #[test]
+    fn owner_handle_nach_entsorgung_nicht_ausgefuehrt() {
+        let region = Region::new();
+        let owner = owner();
+        let ran = Rc::new(Cell::new(false));
+        let (view, handle) = {
+            let ran = ran.clone();
+            block_on(in_owner(&owner, async move {
+                let handle = current_owner_handle().expect("Handle im Owner");
+                let r = ran.clone();
+                assert_eq!(handle.run(move || r.set(true)), Some(()));
+                (View::Text("x".into()), handle)
+            }))
+        };
+        assert!(ran.get());
+        ran.set(false);
+        region.set_owned(owner, view);
+        let r = ran.clone();
+        assert_eq!(handle.run(move || r.set(true)), Some(()));
+        assert!(ran.get());
+        ran.set(false);
+        region.clear();
+        let r = ran.clone();
+        assert_eq!(handle.run(move || r.set(true)), None);
+        assert!(!ran.get());
     }
 }

@@ -248,19 +248,22 @@ async fn execute_load(inner: Rc<LoaderInner>, my: u64, had: bool) {
     if !is_alive(&inner) {
         return;
     }
-    let fut = (inner.f)();
-    let res = fut.await;
+    let owner = crate::core::region::owner();
+    let f_inner = inner.clone();
+    let res = crate::core::region::in_owner(&owner, async move { (f_inner.f)().await }).await;
     if !is_alive(&inner) || my != inner.seq.get() {
+        owner.discard();
         return;
     }
     match res {
         Ok(content) => {
-            inner.main.set_view(content);
+            inner.main.set_owned(owner, content);
             inner.top.clear();
             inner.loaded.set(true);
             set_stamp(true);
         }
         Err(err) => {
+            owner.discard();
             let retry = retry_for(&inner);
             if had {
                 let s = stamp_text();
