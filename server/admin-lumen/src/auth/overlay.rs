@@ -3,10 +3,7 @@
 use crate::auth::login;
 use crate::core::dom;
 use crate::core::events::{Ev, On};
-use crate::core::http::get;
 use crate::core::region::Region;
-use crate::core::task::spawn;
-use crate::state;
 use lumen::{el, View};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -46,7 +43,9 @@ impl Future for WaitLogin {
         if self.0.finished.get() {
             return Poll::Ready(());
         }
-        self.0.wakers.borrow_mut().push(cx.waker().clone());
+        let mut wakers = self.0.wakers.borrow_mut();
+        wakers.retain(|w| !w.will_wake(cx.waker()));
+        wakers.push(cx.waker().clone());
         if self.0.finished.get() {
             Poll::Ready(())
         } else {
@@ -65,9 +64,9 @@ fn dialog_el() -> Option<HtmlDialogElement> {
 
 /// Host-Element; einmal in der Shell.
 pub fn host() -> View {
-    let region = Region::new();
-    OVERLAY.with(|s| {
-        s.borrow_mut().region = Some(region.clone());
+    let region = OVERLAY.with(|s| {
+        let mut st = s.borrow_mut();
+        st.region.get_or_insert_with(Region::new).clone()
     });
     el("dialog")
         .class("overlay md-dialog")
@@ -155,6 +154,19 @@ fn restore_focus(back: Option<Element>) {
                     dom::focus_el(h, true);
                     return;
                 }
+                // SVG u. a.: generisch `focus({preventScroll:true})` aufrufen.
+                let opts = web_sys::FocusOptions::new();
+                opts.set_prevent_scroll(true);
+                let obj: &wasm_bindgen::JsValue = el.unchecked_ref();
+                if let Ok(func) = js_sys::Reflect::get(obj, &wasm_bindgen::JsValue::from_str("focus"))
+                    .and_then(|f| f.dyn_into::<js_sys::Function>())
+                {
+                    if js_sys::Reflect::apply(&func, obj, &js_sys::Array::of1(&opts.into()))
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
             }
         }
         if let Some(main) = dom::by_id("main") {
@@ -200,31 +212,26 @@ pub async fn require_login(reason: &str) {
         if done_slot.claimed.replace(true) {
             return;
         }
+        // Synchron wie JS: `me` und hideOverlay hat das Login-Finish schon erledigt.
+        // Kein GET (würde bei 401 in einem Deadlock mit diesem Slot warten).
         let slot = done_slot.clone();
         let back = back.clone();
-        spawn(async move {
-            match get("me").await {
-                Ok(me) => state::set_me(Some(me)),
-                Err(_) => state::set_me(None),
+        LOGIN.with(|c| {
+            let mut b = c.borrow_mut();
+            let same = b
+                .as_ref()
+                .map(|s| Rc::ptr_eq(s, &slot))
+                .unwrap_or(false);
+            if same {
+                *b = None;
             }
-            hide_overlay();
-            LOGIN.with(|c| {
-                let mut b = c.borrow_mut();
-                let same = b
-                    .as_ref()
-                    .map(|s| Rc::ptr_eq(s, &slot))
-                    .unwrap_or(false);
-                if same {
-                    *b = None;
-                }
-            });
-            slot.finished.set(true);
-            let wakers: Vec<Waker> = slot.wakers.borrow_mut().drain(..).collect();
-            for w in wakers {
-                w.wake();
-            }
-            restore_focus(back);
         });
+        slot.finished.set(true);
+        let wakers: Vec<Waker> = slot.wakers.borrow_mut().drain(..).collect();
+        for w in wakers {
+            w.wake();
+        }
+        restore_focus(back);
     });
     login::show_login(done, reason, None);
     WaitLogin(slot).await;
