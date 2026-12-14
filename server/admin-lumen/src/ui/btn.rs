@@ -122,7 +122,8 @@ impl Btn {
     }
     /// Kopieren mit Rückmeldung am Knopf ("Kopiert" / "Nicht möglich" für 1,6 s).
     pub async fn copy(&self, text: &str) -> bool {
-        let ok = clipboard::copy_text(text).await;
+        let host = dom::by_id(&self.id).and_then(|e| e.closest("dialog").ok().flatten());
+        let ok = clipboard::copy_text_in(text, host.as_ref()).await;
         let id = self.id.clone();
         // Wie `btn.dataset.label`: ein zweiter Klick während der Rückmeldung
         // merkt sich weiterhin den ursprünglichen Text.
