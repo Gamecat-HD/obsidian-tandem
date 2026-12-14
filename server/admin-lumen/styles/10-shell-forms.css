@@ -16,12 +16,19 @@
   background: var(--md-primary); box-shadow: 6px 0 0 -0.5px var(--md-on-surface-variant);
 }
 .brand:hover { text-decoration: none; }
-.nav { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; min-width: 0; }
+/* scroll-padding: rechts die Maskenbreite (28px), damit ein beim Tabben
+   fokussierter Link nicht angeschnitten oder unter dem Fade landet und die
+   Nav ihn vorher in den sichtbaren Bereich scrollt. */
+.nav { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; min-width: 0; scroll-padding: 2px 28px 2px 8px; }
 .nav::-webkit-scrollbar { display: none; }
 .nav.overflowing { mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); }
 .nav a {
   color: var(--md-on-surface-variant); padding: 4px 9px; border-radius: 999px; white-space: nowrap;
+  flex-shrink: 0; scroll-margin: 2px 4px;
 }
+/* Ring innerhalb der Pille: bei overflow-x:auto wird ein außen liegender
+   Ring (offset 2px) am Nav-Rand abgeschnitten. */
+.nav a:focus-visible { outline-offset: -2px; }
 .nav a:hover { color: var(--md-on-surface); background: var(--md-surface-container-high); text-decoration: none; }
 .nav a[aria-current="page"] { color: var(--md-on-secondary-container); background: var(--md-secondary-container); font-weight: 500; }
 .who {
@@ -49,8 +56,17 @@ main:focus { outline: none; }
 .md-btn[aria-disabled="true"] { cursor: default; color: var(--md-on-surface-variant); }
 .md-btn.active { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
 
-.seg { display: inline-flex; border: 1px solid var(--md-outline-variant); border-radius: 8px; overflow: hidden; flex-shrink: 0; }
-.seg .md-btn { border: 0; border-radius: 0; box-shadow: none; }
+/* Wie .seg.ranges/.seg.filters im Original (app.css 818/914): lieber innen
+   scrollen als die Seite verbreitern. Knöpfe schrumpfen dabei nicht. */
+.seg { display: inline-flex; border: 1px solid var(--md-outline-variant); border-radius: 8px; overflow-x: auto; overflow-y: hidden; flex-shrink: 0; max-width: 100%; min-width: 0; scrollbar-width: none; scroll-padding: 2px 6px; }
+.seg::-webkit-scrollbar { display: none; }
+.seg .md-btn { border: 0; border-radius: 0; box-shadow: none; flex-shrink: 0; white-space: nowrap; }
+/* Kleine Seg-Knöpfe: horizontale Maße von .btn.sm im Original (9px/12px,
+   app.css 219) statt des breiteren .md-btn.btn-sm aus 00-base, damit z. B.
+   die Personen-Filterleiste mobil vollständig passt. Höhe bleibt 2rem. */
+.seg .md-btn.btn-sm { padding: 0 9px; font-size: 12px; }
+/* Fokusring innerhalb des Segments, sonst schneidet overflow ihn ab. */
+.seg .md-btn:focus-visible { outline-offset: -3px; }
 .seg .md-btn + .md-btn { border-left: 1px solid var(--md-outline-variant); }
 .seg .md-btn[aria-pressed="true"] { background: var(--md-secondary-container); color: var(--md-on-secondary-container); font-weight: 600; }
 .seg .md-btn .n { color: var(--md-on-surface-variant); font-weight: 400; }
@@ -91,4 +107,7 @@ label.check { display: inline-flex; align-items: center; gap: 8px; cursor: point
 .dlg .form-error:empty { min-height: 0; margin: 0; }
 .inline { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .cmd { display: flex; align-items: center; gap: 6px; margin: 4px 0; max-width: 100%; }
-.cmd code { white-space: nowrap; overflow-x: auto; padding: 4px 8px; background: var(--md-surface-container); border: 1px solid var(--md-outline-variant); border-radius: 8px; min-width: 0; }
+/* Kopierknopf behält seine Textbreite (wie .btn mit white-space:nowrap im
+   Original); der Code daneben schrumpft und scrollt (min-width:0). */
+.cmd .md-btn { flex-shrink: 0; white-space: nowrap; }
+.cmd code { white-space: nowrap; overflow-x: auto; padding: 4px 8px; background: var(--md-surface-container); border: 1px solid var(--md-outline-variant); border-radius: 8px; min-width: 0; flex-shrink: 1; }
