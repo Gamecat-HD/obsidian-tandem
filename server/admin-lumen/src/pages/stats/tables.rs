@@ -4,7 +4,7 @@
 use crate::core::fmt::{fmt_bytes, fmt_ms, fmt_num};
 use crate::core::http::enc;
 use crate::core::json::J;
-use crate::core::region::Region;
+use crate::core::region::{on_cleanup, Region};
 use crate::core::util::{dirname, display_name};
 use crate::pages::stats::ctx::{num_or, user_info};
 use crate::state::space_name;
@@ -418,11 +418,23 @@ pub fn recent_card(recent: &[Value], spaces: &[Value]) -> View {
                     recent_rows_n(&click_recent, &click_spaces, click_recent.len());
                 click_body.set(move || fragment(rows));
                 // JS entfernt den Knopf selbst (`e.currentTarget.remove()`).
-                click_extra.set(|| fragment(vec![]));
+                // Erst im nächsten Microtask, damit der laufende Klick-Handler
+                // nicht samt seinem Listener beim Entfernen gedroppt wird.
+                let extra = click_extra.clone();
+                crate::core::dom::defer(move || extra.set(|| fragment(vec![])));
             },
         );
         extra_region.set(move || btn_view);
     }
+
+    // Regionen gehören dem Seiteninhalt; ohne diesen Halter würde das
+    // Droppen des letzten Region-Handles die Zeilen-Signale leeren.
+    let body_keep = body_region.clone();
+    let extra_keep = extra_region.clone();
+    on_cleanup(move || {
+        drop(body_keep);
+        drop(extra_keep);
+    });
 
     let head = el("div")
         .class("card-head")

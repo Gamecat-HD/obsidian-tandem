@@ -6,21 +6,19 @@ use super::ctx::{ChartGeom, ChartSession};
 use super::timeseries::interval_label;
 use crate::core::dom::{by_id, listen, query, Listener};
 use crate::core::events::{client_xy, key};
-use crate::core::region::on_cleanup;
 use crate::core::svg::Svg;
 use lumen::{el, fragment, View};
-use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, EventTarget};
 
 /// Listener an SVG und `figure` hängen (app.js 4944-4963) — nur für
 /// Nicht-Mini-Diagramme. Listener via `core::dom::listen` am gefüllten
-/// SVG-Element bzw. an der `figure`; Lebensdauer an den umgebenden
-/// Inhalt binden (`on_cleanup`), damit sie beim Verlassen sterben.
-pub(crate) fn attach(geom: Rc<ChartGeom>, session: &ChartSession) {
-    let listeners: Rc<RefCell<Vec<Listener>>> = Rc::new(RefCell::new(Vec::new()));
-
+/// SVG-Element bzw. an der `figure`; der Aufrufer registriert sie im
+/// Cleanup-Rahmen des Inhalts (`on_cleanup`), damit sie beim Verlassen
+/// der Seite verschwinden.
+pub(crate) fn attach(geom: Rc<ChartGeom>, session: &ChartSession) -> Vec<Listener> {
+    let mut out: Vec<Listener> = Vec::new();
     // Zeiger an der eingefüllten SVG (erstes Kindelement des SVG-Platzhalters).
     if let Some(host) = by_id(&session.host_id) {
         if let Some(svg_el) = host.first_element_child() {
@@ -29,7 +27,7 @@ pub(crate) fn attach(geom: Rc<ChartGeom>, session: &ChartSession) {
                 let g = geom.clone();
                 let s = session.clone();
                 let svg = svg_el.clone();
-                listeners.borrow_mut().push(listen(target, "pointermove", false, move |ev| {
+                out.push(listen(target, "pointermove", false, move |ev| {
                     s.kbd.set(false);
                     let rect = svg.get_bounding_client_rect();
                     let px = client_xy(&ev).0 - rect.left();
@@ -42,7 +40,7 @@ pub(crate) fn attach(geom: Rc<ChartGeom>, session: &ChartSession) {
             {
                 let g = geom.clone();
                 let s = session.clone();
-                listeners.borrow_mut().push(listen(target, "pointerleave", false, move |_ev| {
+                out.push(listen(target, "pointerleave", false, move |_ev| {
                     s.cur.set(-1);
                     hide(&g, &s);
                 }));
@@ -56,7 +54,7 @@ pub(crate) fn attach(geom: Rc<ChartGeom>, session: &ChartSession) {
         {
             let g = geom.clone();
             let s = session.clone();
-            listeners.borrow_mut().push(listen(target, "keydown", false, move |ev| {
+            out.push(listen(target, "keydown", false, move |ev| {
                 if g.n() == 0 {
                     return;
                 }
@@ -100,15 +98,13 @@ pub(crate) fn attach(geom: Rc<ChartGeom>, session: &ChartSession) {
         {
             let g = geom.clone();
             let s = session.clone();
-            listeners.borrow_mut().push(listen(target, "blur", false, move |_ev| {
+            out.push(listen(target, "blur", false, move |_ev| {
                 s.cur.set(-1);
                 hide(&g, &s);
             }));
         }
     }
-
-    // Alle Listener sterben mit dem umgebenden Inhalt (kein forget).
-    on_cleanup(move || drop(listeners));
+    out
 }
 
 /// Punkt `i` zeigen (`showAt`, app.js 4912-4941): Hover-Gruppe füllen,

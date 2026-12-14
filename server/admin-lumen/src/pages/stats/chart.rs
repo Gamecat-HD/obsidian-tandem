@@ -7,16 +7,15 @@ use super::chart_draw;
 use super::chart_hover;
 use super::chart_table;
 use super::ctx::{ChartGeom, ChartSession, ChartSpec};
-use crate::core::dom::{self, Listener};
-use crate::core::region::{alive, on_cleanup, Region};
+use crate::core::dom;
+use crate::core::region::{alive, current_owner_handle, on_cleanup};
 use crate::core::svg;
 use lumen::{el, View};
-use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Diagramm aus Spezifikation (`ChartSpec` in `ctx.rs`): gibt die
 /// `figure.chart` zurück; Zeichnen und Interaktion werden nach dem
-/// Einhängen über `dom::defer`/`next_frame` gestartet (SVG-Host füllen,
+/// Einhängen über `dom::defer` gestartet (SVG-Host füllen,
 /// Listener an SVG/`figure`, Breitenänderung neu zeichnen).
 pub fn chart(mut spec: ChartSpec) -> View {
     // Kennung vor der Geometrie vergeben: Clip-Id im SVG baut darauf.
@@ -75,49 +74,42 @@ pub fn chart(mut spec: ChartSpec) -> View {
         .child_opt(table)
         .build();
 
-    // Hover-/Tastatur-Listener leben in eigener Region, die beim Verlassen
-    // der Seite mit dem äußeren Cleanup-Rahmen geleert wird.
-    let hover_region = Region::new();
-    // Breitenänderung: Ersatz für ResizeObserver (Crate hat kein Feature dafür).
-    let resize_slot: Rc<RefCell<Option<Listener>>> = Rc::new(RefCell::new(None));
-    {
-        let slot = resize_slot.clone();
-        let hover = hover_region.clone();
-        on_cleanup(move || {
-            slot.borrow_mut().take();
-            hover.clear();
-            drop(hover);
-        });
-    }
-
+    // Cleanup-Rahmen des Inhalts für spätere defer-Callbacks merken;
+    // Listener hängen dort, nicht am (leeren) Kontext des Microtasks.
+    let owner = current_owner_handle();
     let g0 = geom.clone();
     let s0 = session.clone();
-    let hover0 = hover_region.clone();
     let alive0 = alive();
     dom::defer(move || {
-        if !alive0.get() {
-            return;
-        }
-        chart_draw::draw(&g0, &s0);
-        if !g0.spec.mini {
+        let run = move || {
+            if !alive0.get() {
+                return;
+            }
+            chart_draw::draw(&g0, &s0);
+            let mut listeners = if g0.spec.mini {
+                Vec::new()
+            } else {
+                chart_hover::attach(g0.clone(), &s0)
+            };
+            // Breitenänderung: Ersatz für ResizeObserver (Crate hat kein Feature dafür).
+            let fig_id = s0.fig_id.clone();
             let g = g0.clone();
             let s = s0.clone();
-            hover0.set(move || {
-                chart_hover::attach(g, &s);
-                View::Empty
-            });
+            listeners.push(dom::listen(&dom::window(), "resize", false, move |_| {
+                let Some(fig) = dom::by_id(&fig_id) else { return };
+                let w = fig.client_width() as f64;
+                if w > 0.0 && 120.0_f64.max(w.floor()) != s.width.get() {
+                    chart_draw::draw(&g, &s);
+                }
+            }));
+            // Alle Listener sterben mit dem umgebenden Inhalt.
+            on_cleanup(move || drop(listeners));
+        };
+        if let Some(h) = owner {
+            h.run(run);
+        } else {
+            run();
         }
-        let fig_id = s0.fig_id.clone();
-        let g = g0.clone();
-        let s = s0.clone();
-        let listener = dom::listen(&dom::window(), "resize", false, move |_| {
-            let Some(fig) = dom::by_id(&fig_id) else { return };
-            let w = fig.client_width() as f64;
-            if w > 0.0 && 120.0_f64.max(w.floor()) != s.width.get() {
-                chart_draw::draw(&g, &s);
-            }
-        });
-        *resize_slot.borrow_mut() = Some(listener);
     });
 
     view
