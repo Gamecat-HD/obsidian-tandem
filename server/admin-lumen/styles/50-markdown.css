@@ -6,9 +6,8 @@
    (M3 hat keinen zweiten Dim-Ton), --border/--border-2 -> --md-outline-variant,
    --border-input -> --md-outline, --accent -> --md-primary,
    --accent-soft -> --md-primary-container (Verlauf-Auswahl: --md-secondary-container),
-   --danger -> --md-error, --warn -> --md-tertiary, --ok -> --md-primary
-   (M3 hat kein Gruen-/Bernstein-Token; wie in 30-overlays/40-vault gewaehlt),
-   --diff-add -> --md-primary-container, --diff-del -> --md-error-container.
+   --danger -> --md-error; ok/warn/diff laufen über die zentralen Aliase
+   --ok/--warn/--diff-add/--diff-del aus 00-base.css.
    Radien: Container 12px, Chips/Tags 8px, Inline-Code 4px. Mono-Schrift: Stack wie --mono frueher. */
 
 /* Markdown-Vorschau: gleiche Textspalte wie der Editor */
@@ -49,9 +48,9 @@
 .props-box .kv { gap: 4px 16px; }
 .callout { --cc: var(--md-primary); margin: 0 0 12px; padding: 8px 12px; border-radius: 12px; border-left: 3px solid var(--cc); background: color-mix(in srgb, var(--cc) 8%, var(--md-surface)); }
 /* warn/ok ohne M3-Token: tertiary bzw. primary wie in den Nachbar-Dateien */
-.callout.warn { --cc: var(--md-tertiary); }
-.callout.danger { --cc: var(--md-error); }
-.callout.ok { --cc: var(--md-primary); }
+.callout.warn { --cc: var(--warn); }
+.callout.danger { --cc: var(--danger); }
+.callout.ok { --cc: var(--ok); }
 .callout-title { font-weight: 600; color: var(--cc); margin-bottom: 2px; }
 .callout summary.callout-title { cursor: pointer; }
 .callout-body > :last-child { margin-bottom: 0; }
@@ -69,15 +68,15 @@ details.hash code { display: block; margin-top: 4px; overflow-wrap: anywhere; fo
 .diff { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 12px; line-height: 1.5; overflow: auto; border: 1px solid var(--md-outline-variant); border-radius: 12px; max-height: 60vh; }
 .diff .l { display: flex; white-space: pre-wrap; word-break: break-word; }
 .diff .l > .s { width: 20px; flex-shrink: 0; text-align: center; color: var(--md-on-surface-variant); user-select: none; }
-.diff .l.add { background: var(--md-primary-container); }
-.diff .l.del { background: var(--md-error-container); }
-.diff .l.add > .s { color: var(--md-on-primary-container); }
-.diff .l.del > .s { color: var(--md-on-error-container); }
+.diff .l.add { background: var(--diff-add); }
+.diff .l.del { background: var(--diff-del); }
+.diff .l.add > .s { color: var(--ok-soft-fg); }
+.diff .l.del > .s { color: var(--danger-soft-fg); }
 .diff .l.gap { color: var(--md-on-surface-variant); background: var(--md-surface-container-low); justify-content: center; }
 .diff-legend { font-size: 12px; color: var(--md-on-surface-variant); margin-bottom: 6px; display: flex; gap: 14px; flex-wrap: wrap; }
 .diff-legend .del::before, .diff-legend .add::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 5px; vertical-align: -1px; border-radius: 2px; }
-.diff-legend .del::before { background: var(--md-error-container); border: 1px solid var(--md-on-error-container); }
-.diff-legend .add::before { background: var(--md-primary-container); border: 1px solid var(--md-on-primary-container); }
+.diff-legend .del::before { background: var(--diff-del); border: 1px solid var(--danger); }
+.diff-legend .add::before { background: var(--diff-add); border: 1px solid var(--ok); }
 
 .history { display: grid; grid-template-columns: 240px 1fr; gap: 12px; min-height: 320px; }
 .history .list { border: 1px solid var(--md-outline-variant); border-radius: 12px; overflow: auto; max-height: 60vh; }
@@ -105,9 +104,9 @@ details.hash code { display: block; margin-top: 4px; overflow-wrap: anywhere; fo
 .upload-list .u .n { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace; word-break: break-all; }
 .upload-list .u progress { grid-column: 1 / -1; width: 100%; height: 6px; accent-color: var(--md-primary); }
 .upload-list .u .st { color: var(--md-on-surface-variant); }
-.upload-list .u .st.warn { color: var(--md-tertiary); }
-.upload-list .u .st.err { color: var(--md-error); }
-.upload-list .u .st.ok { color: var(--md-primary); }
+.upload-list .u .st.warn { color: var(--warn); }
+.upload-list .u .st.err { color: var(--danger); }
+.upload-list .u .st.ok { color: var(--ok); }
 .dropzone { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 14px; border: 1px dashed var(--md-outline); border-radius: 12px; background: var(--md-surface-container-low); }
 .dropzone.over { border-color: var(--md-primary); background: var(--md-primary-container); }
 

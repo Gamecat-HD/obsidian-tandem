@@ -26,8 +26,8 @@
 /* Snackbar-Varianten. M3 kennt kein ok/warn: ok über die primary-container-Rolle,
    warn über tertiary-container; error bleibt die gefüllte Fehlerrolle (wie danger). */
 .toast.info { background: var(--md-inverse-surface); color: var(--md-inverse-on-surface); }
-.toast.ok { background: var(--md-primary-container); color: var(--md-on-primary-container); }
-.toast.warn { background: var(--md-tertiary-container); color: var(--md-on-tertiary-container); }
+.toast.ok { background: var(--ok-soft); color: var(--ok-soft-fg); }
+.toast.warn { background: var(--warn-soft); color: var(--warn-soft-fg); }
 .toast.error { background: var(--md-error); color: var(--md-on-error); }
 
 /* Overlay (Anmeldung, Einrichtung) */
@@ -101,9 +101,8 @@ dialog.dlg::backdrop { background: var(--md-scrim); opacity: 0.32; }
 .stat-grid.four { grid-template-columns: repeat(4, 1fr); }
 .stat-grid.three { grid-template-columns: repeat(3, 1fr); }
 .stat { background: var(--md-surface); padding: 10px 12px; min-width: 0; }
-.stat .v { font-size: 18px; font-weight: 600; }
-/* warn: M3 hat keine Warnrolle; tertiary ist die abgesetzte Textfarbe neben error. */
-.stat .v.warn { color: var(--md-tertiary); }
+.stat .v { font-size: 18px; font-weight: 600; font-variant-numeric: normal; }
+.stat .v.warn { color: var(--warn); }
 .stat .v.danger { color: var(--md-error); }
 .stat .l { font-size: 12px; color: var(--md-on-surface-variant); }
 .stat .sub { font-size: 12px; color: var(--md-on-surface-variant); overflow-wrap: anywhere; }

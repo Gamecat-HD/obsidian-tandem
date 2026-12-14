@@ -42,20 +42,6 @@ main {
 }
 main:focus { outline: none; }
 
-.page {
-  width: 100%; max-width: 1100px; margin: 0 auto;
-  padding: 20px 16px 40px;
-}
-.page.wide { max-width: 1400px; }
-.page-head {
-  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  margin-bottom: 16px;
-}
-.page-head h1 { margin-right: auto; }
-.meta { color: var(--md-on-surface-variant); font-size: 12px; }
-.meta.bad { color: var(--md-error); }
-.meta.bad::after { content: " · nicht aktuell"; }
-
 .notice { padding: 16px; color: var(--md-on-surface-variant); }
 
 /* Buttons und Formulare: Knöpfe kommen aus Lumen (md-btn, Sonderfälle in

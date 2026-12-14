@@ -27,10 +27,13 @@
   --ok: var(--md-primary);
   --ok-fg: var(--md-on-primary);
   --ok-soft: var(--md-primary-container);
+  --ok-soft-fg: var(--md-on-primary-container);
   --warn: var(--md-tertiary);
   --warn-soft: var(--md-tertiary-container);
+  --warn-soft-fg: var(--md-on-tertiary-container);
   --diff-add: var(--md-primary-container);
   --diff-del: var(--md-error-container);
+  --danger-soft-fg: var(--md-on-error-container);
   --shadow: 0 8px 24px color-mix(in srgb, var(--md-scrim) 14%, transparent);
   --s1: var(--md-primary);
   --s2: var(--md-tertiary);
@@ -91,9 +94,9 @@ h1:focus, h2:focus, [tabindex="-1"]:focus:not(:focus-visible) { outline: none; }
 /* Text-Hilfsklassen */
 .dim { color: var(--md-on-surface-variant); }
 .small { font-size: 12px; }
-.warn-text { color: var(--md-tertiary); }
-.ok-text { color: var(--md-primary); }
-.danger-text { color: var(--md-error); }
+.warn-text { color: var(--warn); }
+.ok-text { color: var(--ok); }
+.danger-text { color: var(--danger); }
 .ell { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .center { text-align: center; }
 .show-sm { display: none; }

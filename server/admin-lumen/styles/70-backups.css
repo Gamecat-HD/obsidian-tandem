@@ -6,7 +6,7 @@
    --fg-2/--fg-3 -> --md-on-surface-variant, --fg-4 -> --md-outline,
    --border -> --md-outline-variant, --border-2 -> --md-outline,
    --accent -> --md-primary, --accent-soft -> --md-primary-container,
-   --warn -> --md-tertiary (kein Warn-Token vorhanden; nur Markierung),
+   --warn -> --warn (zentraler Alias aus 00-base.css),
    Schatten/Rueckwand ueber color-mix aus --md-scrim (kein eigener Dark-Block).
    Radien: Karten/Container 12px, Zeilen 4px. Mono-Schrift unveraendert. */
 
@@ -133,7 +133,7 @@ ul.bk-files { list-style: none; margin: 0; padding: 4px; }
   .table.audit td.c-detail { grid-column: 1 / -1; color: var(--md-on-surface-variant); font-size: 12px; }
   .table.audit td.c-ip { display: none; }
   .table.audit tr.warn td:first-child { box-shadow: none; }
-  .table.audit tr.warn { box-shadow: inset 3px 0 0 var(--md-tertiary); }
+  .table.audit tr.warn { box-shadow: inset 3px 0 0 var(--warn); }
   .bk-row { grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
   .bk-row.head { display: none; }
   .bk-row .when { order: 2; color: var(--md-on-surface-variant); font-size: 12px; }

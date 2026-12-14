@@ -5,8 +5,8 @@
    --fg -> --md-on-surface, --fg-2/--fg-3 -> --md-on-surface-variant,
    --border -> --md-outline-variant, --border-2 -> --md-outline,
    --accent -> --md-primary, --accent-soft -> --md-primary-container,
-   --danger -> --md-error; --ok -> --md-primary und --warn/--warn-soft ->
-   --md-tertiary/--md-tertiary-container (M3 hat kein Erfolgs-/Warn-Token).
+   --danger -> --md-error; --ok/--warn laufen über die zentralen Aliase
+   --ok/--warn* aus 00-base.css.
    Schrift: var(--md-f), Mono bleibt var(--mono) aus 00-base.css.
    Radien: Zeilen 4px wie im Original, .ext als Klein-Chip 8px.
    Layout (Grid/Flex, Breiten, Abstände) unverändert aus dem Original. */
@@ -19,13 +19,13 @@
 .state-grid .l a { color: inherit; text-decoration: underline; text-decoration-color: var(--md-outline); text-underline-offset: 2px; }
 .state-grid .v { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 7px; }
 .state-grid .sub { font-size: 12px; color: var(--md-on-surface-variant); }
-.state-grid .sub.warn { color: var(--md-tertiary); }
+.state-grid .sub.warn { color: var(--warn); }
 .state-grid .sub.danger { color: var(--md-error); }
 /* Knopf-Sonderfall aus dem Original (.state-grid .btn), auf Lumens md-btn. */
 .state-grid .md-btn { margin-top: 4px; }
 .tone { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--md-on-surface-variant); }
-.tone.ok { background: var(--md-primary); }
-.tone.warn { background: var(--md-tertiary); }
+.tone.ok { background: var(--ok); }
+.tone.warn { background: var(--warn); }
 .tone.danger { background: var(--md-error); }
 .notes { list-style: none; margin: 2px 0 0; padding: 0; font-size: 13px; display: flex; flex-direction: column; gap: 3px; }
 .spark { display: block; padding: 8px 12px 6px; border-top: 1px solid var(--md-outline-variant); color: inherit; }
@@ -87,7 +87,7 @@
 .tree .row:hover .more, .tree .row:focus-within .more, .tree .more[aria-expanded="true"] { opacity: 1; }
 @media (hover: none) and (pointer: coarse) { .tree .more { opacity: 1; } }
 .ext { font-size: 10px; color: var(--md-on-surface-variant); font-family: var(--mono); border: 1px solid var(--md-outline); border-radius: 8px; padding: 0 3px; line-height: 1.4; flex-shrink: 0; }
-.tree .online-n { font-size: 10px; color: var(--md-primary); }
+.tree .online-n { font-size: 10px; color: var(--ok); }
 .search-results .inline { margin: 2px 4px 8px; }
 .hit-group { margin-bottom: 8px; }
 .hit-group .p { font-size: 12px; font-weight: 600; padding: 2px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -97,7 +97,7 @@
 .search-results .hit[aria-current] { background: var(--md-primary-container); }
 .search-results .hit .ln { color: var(--md-on-surface-variant); font-family: var(--mono); min-width: 2.5em; text-align: right; flex-shrink: 0; }
 .search-results .hit .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.search-results .hit .t mark { background: var(--md-tertiary-container); color: inherit; }
+.search-results .hit .t mark { background: var(--warn-soft); color: inherit; }
 
 .file-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: auto; background: var(--md-surface); }
 .file-pane .page { max-width: 900px; margin: 0; }
@@ -109,7 +109,7 @@
 .file-head .path .dir { color: var(--md-on-surface-variant); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex-shrink: 1; }
 .file-head .path .fname { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; max-width: 100%; }
 .file-head .actions { margin-left: auto; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-.file-head .unsaved { font-size: 12px; color: var(--md-tertiary); }
+.file-head .unsaved { font-size: 12px; color: var(--warn); }
 .file-head .unsaved::before { content: "● "; }
 .file-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .file-body.center { align-items: center; justify-content: center; color: var(--md-on-surface-variant); padding: 24px 16px; }

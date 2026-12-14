@@ -1,9 +1,9 @@
 /* Tandem Admin (Lumen) – Personen, Geräte, Protokoll, Konto, Statistik und
    Diagramme. Port von app.css Zeilen 728-874 nach Material 3.
    Farben nur ueber md-Tokens (Hell/Dunkel automatisch), Schrift aus md-f.
-   Alte Farbvariablen sind auf passende md-Tokens abgebildet; Warnung geht
-   auf die Tertiary-Familie (M3 hat kein Warn-Token), die drei Diagramm-
-   reihen auf die M3-Rollen Primary/Tertiary/Secondary statt Original-Hex.
+   Alte Farbvariablen sind auf passende md-Tokens abgebildet; ok/warn und
+   Diagrammreihen laufen über die zentralen Aliase --ok/--warn/--s1..--s3
+   aus 00-base.css.
    Schatten ueber das Scrim-Token; die vom View gesetzte c-Variable und
    alle Layoutwerte bleiben wie im Original. */
 
@@ -63,7 +63,7 @@
 .swatch[aria-checked="true"] { box-shadow: 0 0 0 2px var(--md-on-surface); }
 .members-peek {
   display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
-  padding: 2px 8px; border-radius: 8px; color: var(--md-on-tertiary-container); border: 1px solid var(--md-tertiary); background: var(--md-tertiary-container);
+  padding: 2px 8px; border-radius: 8px; color: var(--warn-soft-fg); border: 1px solid var(--warn); background: var(--warn-soft);
 }
 .members-peek:hover { text-decoration: none; filter: brightness(0.97); }
 .invite dd code { font-size: 12.5px; }
@@ -78,7 +78,7 @@
 .table.audit col.c-ip { width: 8rem; }
 .table.audit td { overflow-wrap: anywhere; }
 .table.audit tr.day th { background: var(--md-surface); color: var(--md-on-surface); font-size: 12px; font-weight: 600; padding-top: 12px; border-bottom: 1px solid var(--md-outline); }
-.table.audit tr.warn td:first-child { box-shadow: inset 3px 0 0 var(--md-tertiary); }
+.table.audit tr.warn td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
 .table.audit td.c-action .badge { margin-left: 0; }
 .table.audit td.c-time time { color: var(--md-on-surface-variant); }
 .table.audit .path { font-family: var(--md-f); font-size: 13px; }
@@ -93,7 +93,6 @@
 .kpi-groups > .card { margin-bottom: 12px; }
 .kpi-groups .card-head { min-height: 34px; padding: 5px 12px; }
 .kpi-groups .card-head h2 { font-size: 13px; color: var(--md-on-surface-variant); }
-.stat .v { font-variant-numeric: normal; }
 .server-line { margin: 0 0 16px; }
 .notice-line { color: var(--md-on-surface-variant); font-size: 13px; margin: 0 0 12px; }
 .seg.ranges { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
@@ -103,14 +102,14 @@
 .chart { margin: 0; position: relative; }
 .chart:focus-visible { outline-offset: 4px; }
 .chart svg { display: block; width: 100%; height: auto; }
-.chart .grid line { stroke: var(--md-outline-variant); stroke-width: 1; shape-rendering: crispEdges; }
-.chart .grid line.base { stroke: var(--md-outline); }
+.chart .grid line { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges; }
+.chart .grid line.base { stroke: var(--border-2); }
 .chart .grid text { fill: var(--md-on-surface-variant); font-size: 11px; font-family: var(--md-f); }
 .chart .grid text.major { fill: var(--md-on-surface-variant); }
 .chart .ylab { text-anchor: end; font-variant-numeric: tabular-nums; }
 .chart .xlab { text-anchor: middle; }
 .chart .nodata { fill: var(--md-on-surface-variant); font-size: 12px; text-anchor: middle; font-family: var(--md-f); }
-.chart .mini-base { stroke: var(--md-outline); stroke-width: 1; shape-rendering: crispEdges; }
+.chart .mini-base { stroke: var(--border-2); stroke-width: 1; shape-rendering: crispEdges; }
 .chart .bars path { fill: var(--c); }
 .chart .lines .line { fill: none; stroke: var(--c); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .chart .lines .area { fill: var(--c); opacity: 0.1; }
@@ -118,9 +117,9 @@
 .chart .hover line { stroke: var(--md-outline); stroke-width: 1; }
 .chart .hover circle { fill: var(--c); stroke: var(--md-surface); stroke-width: 2; }
 .chart .s0, .chart .s0 circle, .key.s0 { --c: var(--md-outline); }
-.chart .s1, .chart .s1 circle { --c: var(--md-primary); }
-.chart .s2, .chart .s2 circle { --c: var(--md-tertiary); }
-.chart .s3, .chart .s3 circle { --c: var(--md-secondary); }
+.chart .s1, .chart .s1 circle { --c: var(--s1); }
+.chart .s2, .chart .s2 circle { --c: var(--s2); }
+.chart .s3, .chart .s3 circle { --c: var(--s3); }
 .chart .tip {
   position: absolute; z-index: 5; pointer-events: none;
   background: var(--md-surface); border: 1px solid var(--md-outline); border-radius: 12px; box-shadow: 0 8px 24px color-mix(in srgb, var(--md-scrim) 16%, transparent);
@@ -133,9 +132,9 @@
 .chart .kbd-hint { display: none; font-size: 11px; color: var(--md-on-surface-variant); }
 .chart:focus-visible .kbd-hint { display: block; }
 .key { display: inline-block; width: 12px; height: 3px; border-radius: 1px; background: var(--c, var(--md-on-surface-variant)); vertical-align: middle; flex-shrink: 0; }
-.key.s1 { --c: var(--md-primary); }
-.key.s2 { --c: var(--md-tertiary); }
-.key.s3 { --c: var(--md-secondary); }
+.key.s1 { --c: var(--s1); }
+.key.s2 { --c: var(--s2); }
+.key.s3 { --c: var(--s3); }
 .legend { list-style: none; margin: 0 0 6px; padding: 0; display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--md-on-surface-variant); }
 .legend li { display: inline-flex; align-items: center; gap: 6px; }
 .chart-table { margin-top: 6px; font-size: 12px; }
@@ -147,8 +146,8 @@
 .table td.usage, .table th.usage { width: 30%; min-width: 80px; }
 .usage .track { display: block; height: 6px; background: var(--md-surface-container-high); border-radius: 3px; overflow: hidden; margin-top: 6px; }
 .usage .bar { display: block; height: 100%; border-radius: 3px; background: var(--c); }
-.usage .bar.s1 { --c: var(--md-primary); }
+.usage .bar.s1 { --c: var(--s1); }
 .heat { display: grid; grid-template-columns: 2.2em repeat(24, minmax(0, 1fr)); gap: 2px; font-size: 11px; color: var(--md-on-surface-variant); }
 .heat .hh { text-align: left; }
 .heat .dd { align-self: center; }
-.heat .cell { aspect-ratio: 1.6; min-height: 10px; border-radius: 2px; background: color-mix(in srgb, var(--md-primary) calc(var(--a, 0) * 100%), var(--md-surface-container-high)); }
+.heat .cell { aspect-ratio: 1.6; min-height: 10px; border-radius: 2px; background: color-mix(in srgb, var(--s1) calc(var(--a, 0) * 100%), var(--md-surface-container-high)); }
