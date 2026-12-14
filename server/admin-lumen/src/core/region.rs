@@ -179,9 +179,23 @@ pub fn alive() -> Alive {
     }
 }
 
+/// Statt `Effect::new` mit verworfenem Handle verwenden. Der Effekt lebt,
+/// solange der aktuelle Inhalt lebt (Cleanup-Rahmen); ohne Rahmen (App-Wurzel)
+/// für die Laufzeit der App. Bei Lumen-Scope-Besitz ist Drop des Handles
+/// unschädlich, der Scope entsorgt den Effekt.
+pub fn effect(f: impl FnMut() + 'static) {
+    let handle = Effect::new(f);
+    if current_frame().is_some() {
+        on_cleanup(move || drop(handle));
+    } else {
+        std::mem::forget(handle);
+    }
+}
+
 /// Bereich, der sich bei jeder Änderung von `sig` neu baut. Der erste Bau ist
-/// synchron; spätere über `dom::defer`, damit Signal-Lesungen im Builder
-/// nicht vom Effekt verfolgt werden. Der Effekt gehört dem aktuellen Inhalt.
+/// synchron und läuft VOR dem Effekt, damit Signal-Lesungen im Builder nicht
+/// vom Effekt verfolgt werden; spätere Bauten über `dom::defer`. Der Effekt
+/// gehört dem aktuellen Inhalt.
 pub fn show<T: Clone + PartialEq + 'static>(sig: &Signal<T>, build: impl Fn(T) -> View + 'static) -> View {
     let region = Region::new();
     let alive_tok = alive();
@@ -189,21 +203,24 @@ pub fn show<T: Clone + PartialEq + 'static>(sig: &Signal<T>, build: impl Fn(T) -
     let weak = Rc::downgrade(&region.inner);
     let pending: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
     let scheduled = Rc::new(Cell::new(false));
+    // Erster Bau außerhalb des Effekts: Builder-Signale werden nicht verfolgt.
+    let initial = sig.get_untracked();
+    {
+        let b = build.clone();
+        region.set(move || b(initial));
+    }
     let mut first = true;
-    let effect = {
+    {
         let sig = sig.clone();
-        let region = region.clone();
-        let build = build.clone();
         let alive_tok = alive_tok.clone();
         let weak = weak.clone();
         let pending = pending.clone();
         let scheduled = scheduled.clone();
-        Effect::new(move || {
+        let build = build.clone();
+        effect(move || {
             let val = sig.get();
             if first {
                 first = false;
-                let b = build.clone();
-                region.set(move || b(val));
                 return;
             }
             *pending.borrow_mut() = Some(val);
@@ -230,14 +247,7 @@ pub fn show<T: Clone + PartialEq + 'static>(sig: &Signal<T>, build: impl Fn(T) -
                 };
                 Region { inner }.set(move || build(val));
             });
-        })
-    };
-    // Mit laufendem Rahmen räumt die Cleanup-Liste den Effekt ab; ohne Rahmen
-    // (App-Wurzel) lebt er für die Laufzeit der App.
-    if current_frame().is_some() {
-        on_cleanup(move || drop(effect));
-    } else {
-        std::mem::forget(effect);
+        });
     }
     region.view()
 }
@@ -366,6 +376,65 @@ mod tests {
         assert!(!cleared.get());
         outer.clear();
         assert!(cleared.get());
+    }
+
+    #[test]
+    fn show_builder_verfolgt_fremdes_signal_nicht() {
+        let driver = signal(0u32);
+        let foreign = signal(0u32);
+        let builds = Rc::new(Cell::new(0usize));
+        let _view = show(&driver, {
+            let foreign = foreign.clone();
+            let builds = builds.clone();
+            move |_| {
+                let _ = foreign.get();
+                builds.set(builds.get() + 1);
+                View::Text("x".into())
+            }
+        });
+        assert_eq!(builds.get(), 1);
+        foreign.set(1);
+        foreign.set(2);
+        assert_eq!(builds.get(), 1);
+    }
+
+    #[test]
+    fn effect_ohne_rahmen_lebt_weiter() {
+        let s = signal(0u32);
+        let runs = Rc::new(Cell::new(0usize));
+        effect({
+            let s = s.clone();
+            let runs = runs.clone();
+            move || {
+                let _ = s.get();
+                runs.set(runs.get() + 1);
+            }
+        });
+        assert_eq!(runs.get(), 1);
+        s.set(1);
+        assert_eq!(runs.get(), 2);
+    }
+
+    #[test]
+    fn effect_stirbt_mit_cleanup_rahmen() {
+        let s = signal(0u32);
+        let runs = Rc::new(Cell::new(0usize));
+        let frame: Frame = Rc::new(RefCell::new(Vec::new()));
+        {
+            let _g = FrameGuard::push(frame.clone());
+            effect({
+                let s = s.clone();
+                let runs = runs.clone();
+                move || {
+                    let _ = s.get();
+                    runs.set(runs.get() + 1);
+                }
+            });
+        }
+        assert_eq!(runs.get(), 1);
+        run_cleanups(frame);
+        s.set(1);
+        assert_eq!(runs.get(), 1);
     }
 
     #[test]
