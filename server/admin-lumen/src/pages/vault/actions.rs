@@ -54,6 +54,9 @@ pub async fn move_file(ctx: &VaultCtx, d: DocRef) {
         },
     )
     .await;
+    if !ctx.alive.get() {
+        return;
+    }
     let Some(to) = to else {
         return;
     };
@@ -72,6 +75,9 @@ pub async fn move_file(ctx: &VaultCtx, d: DocRef) {
     .await
     {
         Ok(_) => {
+            if !ctx.alive.get() {
+                return;
+            }
             toast("Verschoben", ToastKind::Ok);
             let is_current = ctx
                 .current_doc()
@@ -87,6 +93,9 @@ pub async fn move_file(ctx: &VaultCtx, d: DocRef) {
                 refresh_path(ctx);
             }
             load_files(ctx).await;
+            if !ctx.alive.get() {
+                return;
+            }
             update_title(ctx);
         }
         Err(_) => {}
@@ -118,6 +127,9 @@ pub async fn delete_file(ctx: &VaultCtx, d: DocRef) {
         );
     }
     let ok = confirm_view("Datei löschen", fragment(parts), "Löschen", true).await;
+    if !ctx.alive.get() {
+        return;
+    }
     if !ok {
         return;
     }
@@ -133,6 +145,9 @@ pub async fn delete_file(ctx: &VaultCtx, d: DocRef) {
     .await
     {
         Ok(_) => {
+            if !ctx.alive.get() {
+                return;
+            }
             toast_opts(
                 "In den Papierkorb verschoben",
                 ToastKind::Ok,
@@ -150,6 +165,9 @@ pub async fn delete_file(ctx: &VaultCtx, d: DocRef) {
                 close_editor(ctx);
             }
             load_files(ctx).await;
+            if !ctx.alive.get() {
+                return;
+            }
             navigate(&format!("#/vault/{space_enc}"));
         }
         Err(_) => {}
@@ -201,6 +219,9 @@ pub async fn new_note(ctx: &VaultCtx, folder: &str) {
         },
     )
     .await;
+    if !ctx.alive.get() {
+        return;
+    }
     let Some(p) = p else {
         return;
     };
@@ -217,8 +238,14 @@ pub async fn new_note(ctx: &VaultCtx, folder: &str) {
     .await
     {
         Ok(r) => {
+            if !ctx.alive.get() {
+                return;
+            }
             toast("Notiz angelegt", ToastKind::Ok);
             load_files(ctx).await;
+            if !ctx.alive.get() {
+                return;
+            }
             let id = r.s("id");
             if !id.is_empty() {
                 write_pref("vault.mode", "edit");
@@ -245,6 +272,9 @@ pub async fn move_folder(ctx: &VaultCtx, folder: &str) {
         },
     )
     .await;
+    if !ctx.alive.get() {
+        return;
+    }
     let Some(to) = to else {
         return;
     };
@@ -263,6 +293,9 @@ pub async fn move_folder(ctx: &VaultCtx, folder: &str) {
     .await
     {
         Ok(r) => {
+            if !ctx.alive.get() {
+                return;
+            }
             let moved = if r.has("moved") { r.f("moved") } else { 0.0 };
             toast(
                 &format!("{} verschoben", plural(moved, "Datei", "Dateien")),
@@ -270,6 +303,9 @@ pub async fn move_folder(ctx: &VaultCtx, folder: &str) {
             );
             ctx.expanded.borrow_mut().insert(to.clone());
             load_files(ctx).await;
+            if !ctx.alive.get() {
+                return;
+            }
             if let Some(cur_doc) = ctx.current_doc() {
                 if let Some(e) = ctx.entry_by_id(&cur_doc.id) {
                     let new_path = e.s("path");
@@ -306,6 +342,9 @@ pub async fn delete_folder(ctx: &VaultCtx, folder: &str) {
         ))
         .build()]);
     let ok = confirm_view("Ordner löschen", body, "Löschen", true).await;
+    if !ctx.alive.get() {
+        return;
+    }
     if !ok {
         return;
     }
@@ -321,6 +360,9 @@ pub async fn delete_folder(ctx: &VaultCtx, folder: &str) {
     .await
     {
         Ok(r) => {
+            if !ctx.alive.get() {
+                return;
+            }
             let count = if r.has("deleted") { r.f("deleted") } else { n };
             toast_opts(
                 &format!(
@@ -342,6 +384,9 @@ pub async fn delete_folder(ctx: &VaultCtx, folder: &str) {
                 close_editor(ctx);
             }
             load_files(ctx).await;
+            if !ctx.alive.get() {
+                return;
+            }
             if inside {
                 navigate(&format!("#/vault/{space_enc}"));
             }
