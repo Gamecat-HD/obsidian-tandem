@@ -1,6 +1,6 @@
 //! Globaler Zustand (app.js 366-449): angemeldete Person, Listen-Caches,
 //! Editor-Dirty-Check.
-use crate::core::http::get_quiet;
+use crate::core::http::{get_quiet, ApiError};
 use crate::core::json::{list, J};
 use crate::core::task::BoxFut;
 use lumen::{signal, Signal};
@@ -24,10 +24,10 @@ thread_local! {
     static CURRENT_HASH: RefCell<Option<String>> = RefCell::new(None);
 }
 
-/// Erstes Objekt mit passender Kennung (`x && x.id === id`).
+/// Erstes Objekt mit passender Kennung (`x && x.id === id`, strikter Vergleich).
 fn find_by_id<'a>(list: &'a [Value], id: &str) -> Option<&'a Value> {
     list.iter()
-        .find(|x| x.is_object() && x.s("id") == id)
+        .find(|x| x.get("id").and_then(Value::as_str) == Some(id))
 }
 
 /// Antwort von `GET me` (oder `None`); Kopfzeile bindet daran.
@@ -38,40 +38,42 @@ pub fn set_me(v: Option<Value>) {
     // Nur Zustand setzen; die Kopfzeile rendert über `me()` selbst (kein DOM hier).
     ME.with(|m| m.borrow().set(v));
 }
-/// `GET users`; mit `cached` vorhandene Antwort wiederverwenden.
-/// Bei Fehler leere Liste wie `loadUsers(...).catch(() => [])` im JS;
-/// der bisherige Cache bleibt dabei stehen (Nachladen bleibt möglich).
-pub async fn load_users(cached: bool) -> Vec<Value> {
+/// `GET users` wie JS-`loadUsers`: mit `cached` vorhandene Antwort wiederverwenden,
+/// Fehler weiterreichen (Aufrufer zeigen Fehlerzustand mit „Erneut versuchen“);
+/// bei Fehler bleibt der bisherige Cache stehen.
+pub async fn try_load_users(cached: bool) -> Result<Vec<Value>, ApiError> {
     if cached {
         if let Some(v) = USERS.with(|c| c.borrow().clone()) {
-            return v;
+            return Ok(v);
         }
     }
-    match get_quiet("users").await {
-        Ok(v) => {
-            let l = list(&v);
-            set_users(l.clone());
-            l
-        }
-        Err(_) => Vec::new(),
-    }
+    let v = get_quiet("users").await?;
+    let l = list(&v);
+    set_users(l.clone());
+    Ok(l)
 }
-/// `GET spaces`; mit `cached` vorhandene Antwort wiederverwenden.
-/// Bei Fehler leere Liste; der bisherige Cache bleibt stehen.
-pub async fn load_spaces(cached: bool) -> Vec<Value> {
+/// `GET users`; Fehler werden verschluckt (wie `loadUsers(...).catch(() => [])`
+/// an den Stellen, die das im JS tun). Der bisherige Cache bleibt stehen.
+pub async fn load_users(cached: bool) -> Vec<Value> {
+    try_load_users(cached).await.unwrap_or_default()
+}
+/// `GET spaces` wie JS-`loadSpaces`: mit `cached` vorhandene Antwort wiederverwenden,
+/// Fehler weiterreichen; bei Fehler bleibt der bisherige Cache stehen.
+pub async fn try_load_spaces(cached: bool) -> Result<Vec<Value>, ApiError> {
     if cached {
         if let Some(v) = SPACES.with(|c| c.borrow().clone()) {
-            return v;
+            return Ok(v);
         }
     }
-    match get_quiet("spaces").await {
-        Ok(v) => {
-            let l = list(&v);
-            set_spaces(l.clone());
-            l
-        }
-        Err(_) => Vec::new(),
-    }
+    let v = get_quiet("spaces").await?;
+    let l = list(&v);
+    set_spaces(l.clone());
+    Ok(l)
+}
+/// `GET spaces`; Fehler werden verschluckt (wie `loadSpaces(...).catch(() => [])`).
+/// Der bisherige Cache bleibt stehen.
+pub async fn load_spaces(cached: bool) -> Vec<Value> {
+    try_load_spaces(cached).await.unwrap_or_default()
 }
 /// Letzter Stand (ohne Laden).
 pub fn users() -> Vec<Value> {
@@ -106,11 +108,16 @@ pub fn space_name(id: &str, spaces: Option<&[Value]>) -> String {
     };
     match find_by_id(list, id) {
         Some(s) => {
-            let name = s.s("name");
-            if name.is_empty() {
-                id.to_string()
+            // JS: `s && s.name ? s.name : id` (Truthiness, nicht nur nichtleer).
+            if s.b("name") {
+                let name = s.s("name");
+                if name.is_empty() {
+                    id.to_string()
+                } else {
+                    name
+                }
             } else {
-                name
+                id.to_string()
             }
         }
         None => id.to_string(),
