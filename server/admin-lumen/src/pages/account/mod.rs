@@ -12,8 +12,42 @@ pub mod passkeys;
 pub mod profile;
 pub mod sessions;
 
-use lumen::View;
+use crate::core::http::ApiError;
+use crate::core::task::{spawn, BoxFut};
+use crate::pages::account::ctx::AccountCtx;
+use crate::ui::page::{self, Loader};
+use lumen::{fragment, View};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub fn view() -> View {
-    todo!()
+    let slot: Rc<RefCell<Option<Loader>>> = Rc::new(RefCell::new(None));
+    let reload = ctx::make_reload(slot.clone());
+    let actx = AccountCtx::new(reload);
+
+    let loader = {
+        let actx = actx.clone();
+        Loader::new("Das Konto", move || {
+            let actx = actx.clone();
+            Box::pin(async move {
+                let data = ctx::load_data().await?;
+                actx.apply_loaded(&data);
+                let mut cards: Vec<View> = Vec::with_capacity(4);
+                cards.push(profile::profile_card(&actx, &data));
+                cards.push(sessions::sessions_card(&actx, &data));
+                cards.push(passkeys::passkeys_card(&actx, &data.passkeys));
+                if let Some(card) = admins::admins_card(&data.admins) {
+                    cards.push(card);
+                }
+                Ok::<View, ApiError>(fragment(cards))
+            }) as BoxFut<Result<View, ApiError>>
+        })
+    };
+    *slot.borrow_mut() = Some(loader.clone());
+
+    spawn(async move {
+        let _ = crate::state::load_users(true).await;
+    });
+
+    page::page("Konto", Some(page::refresh_button(&loader)), loader.view())
 }
