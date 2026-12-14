@@ -5,7 +5,7 @@
 //! füllt sie beim Zeigen eines Wertes.
 use super::ctx::{ChartGeom, ChartKind, ChartSession};
 use super::{chart_hover, ticks};
-use crate::core::svg::{fill_host, Svg};
+use crate::core::svg::Svg;
 
 /// Zahl wie JS `${v}` formatieren (`-0` wird zu `0`).
 fn num(v: f64) -> String {
@@ -37,7 +37,27 @@ pub(crate) fn draw(geom: &ChartGeom, session: &ChartSession) {
     let plot_h = geom.plot_h();
     let clip = format!("url(#{}-clip)", spec.id);
 
-    let mut root = Svg::new("svg")
+    // Wie im JS bleibt das SVG-Element über Neuzeichnungen bestehen; nur
+    // seine Kinder werden geleert, damit die Hover-Listener daran haften.
+    let Some(host) = crate::core::dom::by_id(&session.host_id) else {
+        return;
+    };
+    let existing = host
+        .first_element_child()
+        .filter(|e| e.tag_name().eq_ignore_ascii_case("svg"));
+    let fresh = existing.is_none();
+    let mut root = match existing {
+        Some(el) => {
+            while let Some(first) = el.first_child() {
+                if el.remove_child(&first).is_err() {
+                    break;
+                }
+            }
+            Svg { el }
+        }
+        None => Svg::new("svg"),
+    };
+    root = root
         .attr("viewBox", &format!("0 0 {} {}", num(w), num(h)))
         .attr("width", &num(w))
         .attr("height", &num(h))
@@ -340,8 +360,15 @@ pub(crate) fn draw(geom: &ChartGeom, session: &ChartSession) {
         .attr("visibility", "hidden");
     root = root.child(hover);
 
-    if !fill_host(&session.host_id, root) {
-        return;
+    if fresh {
+        while let Some(first) = host.first_child() {
+            if host.remove_child(&first).is_err() {
+                break;
+            }
+        }
+        if host.append_child(root.element()).is_err() {
+            return;
+        }
     }
     let cur = session.cur.get();
     if cur >= 0 {

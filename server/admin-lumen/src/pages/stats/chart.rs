@@ -8,7 +8,7 @@ use super::chart_hover;
 use super::chart_table;
 use super::ctx::{ChartGeom, ChartSession, ChartSpec};
 use crate::core::dom::{self, Listener};
-use crate::core::region::on_cleanup;
+use crate::core::region::{alive, on_cleanup, Region};
 use crate::core::svg;
 use lumen::{el, View};
 use std::cell::RefCell;
@@ -75,21 +75,37 @@ pub fn chart(mut spec: ChartSpec) -> View {
         .child_opt(table)
         .build();
 
+    // Hover-/Tastatur-Listener leben in eigener Region, die beim Verlassen
+    // der Seite mit dem äußeren Cleanup-Rahmen geleert wird.
+    let hover_region = Region::new();
     // Breitenänderung: Ersatz für ResizeObserver (Crate hat kein Feature dafür).
     let resize_slot: Rc<RefCell<Option<Listener>>> = Rc::new(RefCell::new(None));
     {
         let slot = resize_slot.clone();
+        let hover = hover_region.clone();
         on_cleanup(move || {
             slot.borrow_mut().take();
+            hover.clear();
+            drop(hover);
         });
     }
 
     let g0 = geom.clone();
     let s0 = session.clone();
+    let hover0 = hover_region.clone();
+    let alive0 = alive();
     dom::defer(move || {
+        if !alive0.get() {
+            return;
+        }
         chart_draw::draw(&g0, &s0);
         if !g0.spec.mini {
-            chart_hover::attach(g0.clone(), &s0);
+            let g = g0.clone();
+            let s = s0.clone();
+            hover0.set(move || {
+                chart_hover::attach(g, &s);
+                View::Empty
+            });
         }
         let fig_id = s0.fig_id.clone();
         let g = g0.clone();
@@ -97,7 +113,7 @@ pub fn chart(mut spec: ChartSpec) -> View {
         let listener = dom::listen(&dom::window(), "resize", false, move |_| {
             let Some(fig) = dom::by_id(&fig_id) else { return };
             let w = fig.client_width() as f64;
-            if w > 0.0 && w != s.width.get() {
+            if w > 0.0 && 120.0_f64.max(w.floor()) != s.width.get() {
                 chart_draw::draw(&g, &s);
             }
         });
