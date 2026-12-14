@@ -14,22 +14,22 @@ use crate::pages::users::invite_dialog::{invite_dialog, InviteOpts};
 use crate::pages::vault::ctx::VaultCtx;
 use crate::state;
 use crate::ui::btn::{Btn, BtnOpts, Kind};
-use crate::ui::page::{error_el, loading_el, refocus};
+use crate::ui::page::{error_el_async, loading_el, refocus_in};
 use crate::ui::widgets::color_dot;
 use lumen::{el, fragment, View};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::rc::Rc;
-use wasm_bindgen::JsCast;
 
-/// Retry für `error_el`: `load::reload` als sync-Aufruf spawnen.
-fn reload_retry(ctx: &VaultCtx) -> Rc<dyn Fn()> {
+/// Retry für `error_el_async`: `load::reload` asynchron ausführen,
+/// Knopf bleibt bis zum Abschluss gesperrt (JS `busy(btn, retry)`).
+fn reload_retry(ctx: &VaultCtx) -> Rc<dyn Fn() -> BoxFut<()>> {
     let c = ctx.clone();
     Rc::new(move || {
         let c = c.clone();
-        spawn(async move {
+        Box::pin(async move {
             load::reload(&c).await;
-        });
+        })
     })
 }
 
@@ -60,15 +60,6 @@ fn me_id() -> Option<String> {
     })
 }
 
-/// Fallback-Fokus: erstes `h2` im Tab-Bereich (wie JS-`refocus`-Fallback).
-fn focus_h2() {
-    if let Some(elm) = dom::query("#vault-tab-pane h2") {
-        if let Some(h) = elm.dyn_ref::<web_sys::HtmlElement>() {
-            dom::focus_el(h, true);
-        }
-    }
-}
-
 /// `renderDevices()` (app.js 3915-3962): Geräte der Mitglieder, Geräte ohne
 /// Vault („Noch keinem Vault zugeordnet“), „Gerät einladen“ in `ctx.tab_pane`;
 /// nutzt `deviceList`/`looseDevices`/`inviteDialog` aus `pages::users`.
@@ -81,13 +72,20 @@ pub async fn render_devices(ctx: &VaultCtx) {
     };
     if needs_info {
         load::load_info(ctx).await;
+        if !ctx.alive.get() {
+            return;
+        }
         if ctx.not_found.get() {
             return;
         }
     }
     let users_missing = ctx.users.borrow().is_none();
     if users_missing {
-        match get_quiet("users").await {
+        let res = get_quiet("users").await;
+        if !ctx.alive.get() {
+            return;
+        }
+        match res {
             Ok(v) => {
                 let l = list(&v);
                 *ctx.users.borrow_mut() = Some(l.clone());
@@ -98,7 +96,7 @@ pub async fn render_devices(ctx: &VaultCtx) {
                 ctx.tab_pane.set(move || {
                     el("div")
                         .class("page")
-                        .child(error_el(
+                        .child(error_el_async(
                             "Geräte konnten nicht geladen werden",
                             Some(&e),
                             Some(retry),
@@ -119,7 +117,7 @@ pub async fn render_devices(ctx: &VaultCtx) {
         ctx.tab_pane.set(move || {
             el("div")
                 .class("page")
-                .child(error_el(
+                .child(error_el_async(
                     "Geräte konnten nicht geladen werden",
                     info_error.as_ref(),
                     Some(retry),
@@ -149,17 +147,33 @@ pub async fn render_devices(ctx: &VaultCtx) {
     let reload: Reload = Rc::new(move |key: Option<String>| -> BoxFut<()> {
         let c = reload_ctx.clone();
         Box::pin(async move {
-            if let Ok(v) = get_quiet("users").await {
-                let l = list(&v);
-                *c.users.borrow_mut() = Some(l.clone());
-                state::set_users(l);
+            let res = get_quiet("users").await;
+            if !c.alive.get() {
+                return;
+            }
+            match res {
+                Ok(v) => {
+                    let l = list(&v);
+                    *c.users.borrow_mut() = Some(l.clone());
+                    state::set_users(l);
+                }
+                // JS: `ctx.users = await loadUsers()` bricht bei Fehler ab.
+                Err(_) => return,
             }
             load::load_info(&c).await;
-            render_devices(&c).await;
-            let key = key.unwrap_or_default();
-            if !refocus(&key) {
-                focus_h2();
+            if !c.alive.get() || c.not_found.get() {
+                return;
             }
+            render_devices(&c).await;
+            if !c.alive.get() || c.not_found.get() {
+                return;
+            }
+            let key = key.unwrap_or_default();
+            let _ = refocus_in(
+                "#vault-tab-pane",
+                &key,
+                Some("#vault-tab-pane h2"),
+            );
         })
     });
 
@@ -176,6 +190,30 @@ pub async fn render_devices(ctx: &VaultCtx) {
         .collect();
     here.sort_by(|a, b| collate(&display_name(a), &display_name(b)));
 
+    ctx.tab_pane.set(move || {
+        devices_page(
+            space,
+            vault_name,
+            here,
+            member_ids,
+            me_id,
+            reload,
+        )
+    });
+
+    load::render_head_state(ctx);
+}
+
+/// Zugehörige Seite zusammenbauen (läuft im `tab_pane`-Bereich, damit
+/// Effekte/Timer der Gerätelisten mit dem Inhalt sterben).
+fn devices_page(
+    space: String,
+    vault_name: String,
+    here: Vec<Value>,
+    member_ids: HashSet<String>,
+    me_id: Option<String>,
+    reload: Reload,
+) -> View {
     let mut total: f64 = 0.0;
     let mut groups: Vec<View> = Vec::new();
     for u in &here {
@@ -379,14 +417,10 @@ pub async fn render_devices(ctx: &VaultCtx) {
         )
     };
 
-    ctx.tab_pane.set(move || {
-        let mut page_el = el("div").class("page").class("devices-page");
-        page_el = page_el.child(first_section);
-        if let Some(s) = second_section {
-            page_el = page_el.child(s);
-        }
-        page_el.build()
-    });
-
-    load::render_head_state(ctx);
+    let mut page_el = el("div").class("page").class("devices-page");
+    page_el = page_el.child(first_section);
+    if let Some(s) = second_section {
+        page_el = page_el.child(s);
+    }
+    page_el.build()
 }
