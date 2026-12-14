@@ -13,7 +13,7 @@ pub mod profile;
 pub mod sessions;
 
 use crate::core::http::ApiError;
-use crate::core::task::{spawn, BoxFut};
+use crate::core::task::BoxFut;
 use crate::pages::account::ctx::AccountCtx;
 use crate::ui::page::{self, Loader};
 use lumen::{fragment, View};
@@ -30,6 +30,8 @@ pub fn view() -> View {
         Loader::new("Das Konto", move || {
             let actx = actx.clone();
             Box::pin(async move {
+                // JS: `await loadUsers(true).catch(() => [])` vor `page(..)`/`load()`.
+                let _ = crate::state::try_load_users(true).await;
                 let data = ctx::load_data().await?;
                 actx.apply_loaded(&data);
                 let mut cards: Vec<View> = Vec::with_capacity(4);
@@ -44,10 +46,6 @@ pub fn view() -> View {
         })
     };
     *slot.borrow_mut() = Some(loader.clone());
-
-    spawn(async move {
-        let _ = crate::state::load_users(true).await;
-    });
 
     let view = page::page("Konto", Some(page::refresh_button(&loader)), loader.view());
     // Loader startet nicht von selbst; erstes Laden anstoßen.

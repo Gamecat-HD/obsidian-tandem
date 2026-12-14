@@ -28,7 +28,8 @@ pub async fn add_passkey(btn: Btn, reload: Reload) {
                     .to_string(),
             ),
             validate: Some(Rc::new(|v: &str| {
-                if v.chars().count() > 60 {
+                // JS `v.length`: UTF-16-Einheiten zählen.
+                if v.encode_utf16().count() > 60 {
                     Some("Höchstens 60 Zeichen.".to_string())
                 } else {
                     None
