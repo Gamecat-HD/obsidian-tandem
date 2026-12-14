@@ -20,7 +20,7 @@ use crate::state::{load_users, users};
 use crate::ui::btn::{busy_click, Btn, Kind};
 use crate::ui::page::{page, refresh_button, Loader};
 use lumen::{el, fragment, View};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 
@@ -66,7 +66,9 @@ pub fn view(query: String) -> View {
                     if !focus_alive.get() {
                         return;
                     }
-                    if let Some(tr) = query_all("tbody tr[data-id]").get(first_new).cloned() {
+                    // Wie JS `box.querySelectorAll`: auf die Loader-Box
+                    // begrenzen (Box-Element selbst ist nicht greifbar).
+                    if let Some(tr) = query_all(".box tbody tr[data-id]").get(first_new).cloned() {
                         let _ = tr.set_attribute("tabindex", "-1");
                         if let Ok(html) = tr.dyn_into::<web_sys::HtmlElement>() {
                             focus_el(&html, false);
@@ -116,13 +118,31 @@ pub fn view(query: String) -> View {
 
     let loader_ctx = ctx.clone();
     let loader_update = update_foot.clone();
+    // Eigene Generation wie `seq` im JS-Loader: Der Loader verwirft ein
+    // veraltetes Ergebnis erst nach Rückkehr der Closure, die Seiteneffekte
+    // unten (rows/cursor/ended, user_options, Fußzeile) aber müssten dann
+    // schon gelaufen sein und würden die an `ctx.rows` gebundene Tabelle
+    // auf den alten Filter kippen. Daher nach jedem `.await` abbrechen,
+    // wenn ein neuerer Ladevorgang gestartet ist (oder die Seite weg ist).
+    let loader_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+    let loader_alive = alive_tok.clone();
     let loader = Loader::new("Das Protokoll", move || {
         let ctx = loader_ctx.clone();
         let update_foot = loader_update.clone();
+        let gen = loader_gen.clone();
+        let alive_tok = loader_alive.clone();
+        let my_gen = gen.get().wrapping_add(1);
+        gen.set(my_gen);
         Box::pin(async move {
             let filter = ctx.filter_snapshot();
             let page = fetch_page(&filter, None).await?;
+            if !alive_tok.get() || my_gen != gen.get() {
+                return Ok(View::Empty);
+            }
             load_users(true).await;
+            if !alive_tok.get() || my_gen != gen.get() {
+                return Ok(View::Empty);
+            }
             ctx.replace_page(page);
             let cur = filter.user.clone();
             let all = users();
@@ -155,7 +175,8 @@ pub fn view(query: String) -> View {
         filter_loader.reload();
     };
     let toolbar = toolbar_view(&ctx, on_filter);
-    let body = fragment(vec![toolbar, loader.view(), foot_region.view()]);
+    let foot = el("div").class("audit-foot").child(foot_region.view()).build();
+    let body = fragment(vec![toolbar, loader.view(), foot]);
     let view = page("Protokoll", Some(refresh_button(&loader)), body);
 
     // `Loader::view()` startet in ui/page.rs nicht selbst; erstes Laden
