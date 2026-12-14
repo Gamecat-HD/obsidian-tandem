@@ -49,5 +49,8 @@ pub fn view() -> View {
         let _ = crate::state::load_users(true).await;
     });
 
-    page::page("Konto", Some(page::refresh_button(&loader)), loader.view())
+    let view = page::page("Konto", Some(page::refresh_button(&loader)), loader.view());
+    // Loader startet nicht von selbst; erstes Laden anstoßen.
+    loader.reload();
+    view
 }
