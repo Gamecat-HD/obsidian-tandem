@@ -1,7 +1,6 @@
 //! Papierkorb-Tab, nach Ordner gruppiert (app.js 3965-4018: `renderTrash`).
 //! Auftrag: P-vault-trash.
 
-use crate::core::dom;
 use crate::core::fmt::{fmt_num, plural};
 use crate::core::http::{api, enc, ApiError, Method, Opts};
 use crate::core::json::J;
@@ -12,13 +11,12 @@ use crate::pages::vault::{load, trash_conflict};
 use crate::shared::files::kind_label;
 use crate::ui::btn::{busy_click, Btn, BtnOpts, Kind};
 use crate::ui::dialog::{open_dialog, DialogButton, DialogSpec};
-use crate::ui::page::{empty_el, error_el, loading_el, refocus};
+use crate::ui::page::{empty_el, error_el, loading_el, refocus_in};
 use crate::ui::toast::{toast, toast_opts, ToastKind, ToastOpts};
 use crate::ui::widgets::{e2ee_notice, person_label, table, th, time_el, TableOpts, Th, TimeOpts};
 use lumen::{el, fragment, View};
 use serde_json::Value;
 use std::rc::Rc;
-use wasm_bindgen::JsCast;
 
 /// `renderTrash()` (app.js 3965-4018): gelöschte Dateien nach Ordner,
 /// „Alle N wiederherstellen“ je Gruppe, Einzel-Wiederherstellen mit
@@ -217,7 +215,7 @@ pub fn render_trash(ctx: &VaultCtx) {
             let next_id = gone
                 .get(gone_idx + 1)
                 .map(|g| g.s("id"))
-                .unwrap_or_default();
+                .unwrap_or_else(|| "undefined".to_string());
 
             let btn = Btn::new("Wiederherstellen");
             let click_ctx = ctx.clone();
@@ -410,13 +408,9 @@ async fn restore_one(ctx: &VaultCtx, f: &Value) -> Result<(), ApiError> {
 /// Fokus auf `[data-key=key]` bzw. auf die Papierkorb-Überschrift legen.
 async fn after(ctx: &VaultCtx, key: String) {
     let _ = load::load_files(ctx).await;
-    render_trash(ctx);
-    if !refocus(&key) {
-        if let Some(h) = dom::query("#vault-tab-pane h2") {
-            let _ = h.set_attribute("tabindex", "-1");
-            if let Ok(h) = h.dyn_into::<web_sys::HtmlElement>() {
-                dom::focus_el(&h, true);
-            }
-        }
+    if !ctx.alive.get() {
+        return;
     }
+    render_trash(ctx);
+    let _ = refocus_in("#vault-tab-pane", &key, Some("#vault-tab-pane h2"));
 }
