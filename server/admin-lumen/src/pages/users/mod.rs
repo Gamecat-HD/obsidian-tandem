@@ -383,7 +383,10 @@ fn clear_input_value(id: &str) {
 
 /// Eintrag per `[data-key="person:<id>"]` suchen.
 fn entry_el(id: &str) -> Option<Element> {
-    dom::query(&format!("[data-key=\"person:{id}\"]"))
+    let want = format!("person:{id}");
+    dom::query_all("[data-key]")
+        .into_iter()
+        .find(|el| el.get_attribute("data-key").as_deref() == Some(want.as_str()))
 }
 
 /// `scrollIntoView({ block })` für ein gefundenes Element.
