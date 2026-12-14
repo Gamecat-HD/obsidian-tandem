@@ -1,7 +1,7 @@
 //! Dialog „Gerät einladen“ samt Einladungscode-Anzeige und Anleitung:
 //! JS `inviteDialog` (app.js 1941-2010). Wird auch von der Vault-Ansicht
 //! (app.js 3946, mit `opts.space`) genutzt. Auftrag: P-users-invite_dialog.
-use crate::core::clipboard::copy_text;
+use crate::core::clipboard::copy_text_in;
 use crate::core::dom;
 use crate::core::http::{api, enc, Method, Opts};
 use crate::core::json::J;
@@ -416,7 +416,10 @@ fn field_view(for_id: &str, label: &str, input: View) -> View {
 /// Text kurz direkt im DOM ersetzen (das `data-label`-Attribut merkt sich
 /// wie im JS den Originaltext für einen zweiten Klick).
 async fn copy_with_feedback(ctl: &DialogCtl, label: &str, text: &str) {
-    let ok = copy_text(text).await;
+    // Rückfall-Textarea in den eigenen Dialog hängen (wie JS `btn.closest('dialog')`).
+    let dlg = ctl.element();
+    let host: Option<&web_sys::Element> = dlg.as_ref().map(|d| -> &web_sys::Element { &**d });
+    let ok = copy_text_in(text, host).await;
     let Some(btn) = find_dialog_button(ctl, label) else {
         return;
     };
