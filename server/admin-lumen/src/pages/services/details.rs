@@ -9,7 +9,8 @@ use crate::core::events::{target_value, Ev, On};
 use crate::core::fmt;
 use crate::core::http::{api, enc, post, Method, Opts};
 use crate::core::json::J;
-use crate::core::task::BoxFut;
+use crate::core::region::alive;
+use crate::core::task::{spawn, BoxFut};
 use crate::shared::members;
 use crate::state;
 use crate::ui::btn::{busy_click, Btn, BtnOpts, Kind};
@@ -108,24 +109,42 @@ fn vault_row(ctx: &ServicesCtx, service: &Value, who: &str, m: &Value) -> View {
         let m_id = id.clone();
         let service_id = service_id.clone();
         let aria = format!("{who} aus {sname} entfernen");
-        let click = busy_click(&btn, None, move || {
+        let alive_tok = alive();
+        let click_btn = btn.clone();
+        let click = move || {
             let who = who.clone();
             let sname = sname.clone();
             let ctx = ctx.clone();
             let m_id = m_id.clone();
             let service_id = service_id.clone();
-            Box::pin(async move {
+            let alive_tok = alive_tok.clone();
+            let click_btn = click_btn.clone();
+            spawn(async move {
+                // JS: Confirm vor `busy`, Knopf erst während der API-Arbeit sperren.
                 let msg = format!("{who} kann „{sname}“ nicht mehr lesen.");
                 if !confirm("Zugriff entziehen", &msg, "Zugriff entziehen", true).await {
                     return;
                 }
-                if members::remove_member(&m_id, &service_id).await.is_err() {
+                if !alive_tok.get() {
                     return;
                 }
-                toast(&format!("{who} aus „{sname}“ entfernt"), ToastKind::Ok);
-                ctx.reload(Some(&format!("add:{service_id}"))).await;
-            }) as BoxFut<()>
-        });
+                click_btn
+                    .busy(
+                        None,
+                        async {
+                            if members::remove_member(&m_id, &service_id).await.is_err() {
+                                return;
+                            }
+                            if !alive_tok.get() {
+                                return;
+                            }
+                            toast(&format!("{who} aus „{sname}“ entfernt"), ToastKind::Ok);
+                            ctx.reload(Some(&format!("add:{service_id}"))).await;
+                        },
+                    )
+                    .await;
+            });
+        };
         btn.view_opts(
             Kind::Tonal,
             BtnOpts {
@@ -221,18 +240,23 @@ fn add_row(
             let who = who.to_string();
             let spaces_for_names = spaces.clone();
             let selected = selected.clone();
+            let alive_tok = alive();
             busy_click(&add_btn, None, move || {
                 let ctx = ctx.clone();
                 let service_id = service_id.clone();
                 let who = who.clone();
                 let spaces_for_names = spaces_for_names.clone();
                 let selected = selected.clone();
+                let alive_tok = alive_tok.clone();
                 Box::pin(async move {
                     let space_id = selected.get_untracked();
                     if members::set_member(&space_id, &service_id, "read", false)
                         .await
                         .is_err()
                     {
+                        return;
+                    }
+                    if !alive_tok.get() {
                         return;
                     }
                     let space_name = state::space_name(&space_id, Some(&spaces_for_names));
@@ -365,20 +389,26 @@ fn token_row(ctx: &ServicesCtx, service: &Value, who: &str, t: &Value) -> View {
     let flip = Btn::new(flip_label);
     let flip_view = {
         let flip_aria = format!("{name} {}", if revoked { "entsperren" } else { "sperren" });
+        let alive_tok = alive();
         let click = busy_click(&flip, None, {
             let ctx = ctx.clone();
             let token_id = token_id.clone();
             let name = name.clone();
             let key = key.clone();
+            let alive_tok = alive_tok.clone();
             move || {
                 let ctx = ctx.clone();
                 let token_id = token_id.clone();
                 let name = name.clone();
                 let key = key.clone();
+                let alive_tok = alive_tok.clone();
                 Box::pin(async move {
                     let endpoint = if revoked { "unrevoke" } else { "revoke" };
                     let path = format!("devices/{}/{}", enc(&token_id), endpoint);
                     if post(&path, json!({})).await.is_err() {
+                        return;
+                    }
+                    if !alive_tok.get() {
                         return;
                     }
                     let msg = if revoked {
@@ -406,7 +436,9 @@ fn token_row(ctx: &ServicesCtx, service: &Value, who: &str, t: &Value) -> View {
     // Entfernen
     let del = Btn::new("Entfernen");
     let del_view = {
-        let click = busy_click(&del, None, {
+        let alive_tok = alive();
+        let click_btn = del.clone();
+        let click = {
             let ctx = ctx.clone();
             let token_id = token_id.clone();
             let name = name.clone();
@@ -418,32 +450,46 @@ fn token_row(ctx: &ServicesCtx, service: &Value, who: &str, t: &Value) -> View {
                 let name = name.clone();
                 let who = who.clone();
                 let service_id = service_id.clone();
-                Box::pin(async move {
+                let alive_tok = alive_tok.clone();
+                let click_btn = click_btn.clone();
+                spawn(async move {
+                    // JS: Confirm vor `busy`, Knopf erst während der API-Arbeit sperren.
                     let suffix = if revoked { "" } else { " und ist sofort ungültig" };
-                    let msg = format!(
-                        "{name} von {who} wird endgültig entfernt{suffix}."
-                    );
+                    let msg = format!("{name} von {who} wird endgültig entfernt{suffix}.");
                     if !confirm("Token entfernen", &msg, "Entfernen", true).await {
                         return;
                     }
-                    let path = format!("devices/{}", enc(&token_id));
-                    if api(
-                        &path,
-                        Opts {
-                            method: Method::Delete,
-                            ..Opts::default()
-                        },
-                    )
-                    .await
-                    .is_err()
-                    {
+                    if !alive_tok.get() {
                         return;
                     }
-                    toast(&format!("{name} entfernt"), ToastKind::Ok);
-                    ctx.reload(Some(&format!("person:{service_id}"))).await;
-                }) as BoxFut<()>
+                    click_btn
+                        .busy(
+                            None,
+                            async {
+                                let path = format!("devices/{}", enc(&token_id));
+                                if api(
+                                    &path,
+                                    Opts {
+                                        method: Method::Delete,
+                                        ..Opts::default()
+                                    },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    return;
+                                }
+                                if !alive_tok.get() {
+                                    return;
+                                }
+                                toast(&format!("{name} entfernt"), ToastKind::Ok);
+                                ctx.reload(Some(&format!("person:{service_id}"))).await;
+                            },
+                        )
+                        .await;
+                });
             }
-        });
+        };
         del.view_opts(
             Kind::Tonal,
             BtnOpts {
