@@ -36,6 +36,8 @@ pub fn counts(ctx: &BackupCtx) -> BackupCounts {
             "moved" => c.moved += 1,
             "missing" => c.missing += 1,
             "same" => c.same += 1,
+            // JS zählt c[f.status] fort, also auch ein "added" aus files.
+            "added" => c.added += 1,
             other => *c.other.entry(other.to_string()).or_insert(0) += 1,
         }
     }
@@ -177,12 +179,14 @@ pub fn render_tools(ctx: &Rc<BackupCtx>) {
             ("added", "Neu seit Sicherung", c.added),
             ("all", "Alle", c.all),
         ];
+        let seg_id = dom::uid("bk-filters");
         let mut seg_children: Vec<View> = Vec::new();
         for (k, l, n) in filters {
             let is_cur = current == k;
             let disabled = n == 0 && k != "all" && !is_cur;
             let ctx_f = ctx_t.clone();
             let k_owned = k.to_string();
+            let seg_id_c = seg_id.clone();
             // Rohes <button> statt ui::btn: der Zähler steht in einem
             // span.n im Knopf; ui::btn kann nur reinen Text. Klassen
             // md-btn-Klein entsprechen Kind::Tonal + small.
@@ -198,13 +202,19 @@ pub fn render_tools(ctx: &Rc<BackupCtx>) {
                 .onclick(move || {
                     *ctx_f.filter.borrow_mut() = Some(k_owned.clone());
                     ctx_f.shown.set(300);
-                    render_tools(&ctx_f);
+                    // Wie JS: nur aria-pressed an den vorhandenen Knöpfen
+                    // nachziehen, Toolbar nicht neu aufbauen (Fokus/Suche).
+                    for b in dom::query_all(&format!("#{seg_id_c} button")) {
+                        let pressed = b.get_attribute("data-k").as_deref() == Some(k_owned.as_str());
+                        let _ = b.set_attribute("aria-pressed", if pressed { "true" } else { "false" });
+                    }
                     render_list(&ctx_f);
                 })
                 .build();
             seg_children.push(btn_view);
         }
         let seg = el("div")
+            .attr("id", seg_id)
             .class("seg filters")
             .attr("role", "group")
             .attr("aria-label", "Anzeigen")
