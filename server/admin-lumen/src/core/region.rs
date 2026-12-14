@@ -43,6 +43,20 @@ fn run_cleanups(frame: Frame) {
         let mut b = frame.borrow_mut();
         std::mem::take(&mut *b)
     };
+    if list.is_empty() {
+        return;
+    }
+    // Cleanups laufen ohne umgebenden Rahmen, damit sie nicht versehentlich
+    // an den noch aktiven äußeren Inhalt andocken.
+    struct Restore(Vec<Frame>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let saved = std::mem::take(&mut self.0);
+            FRAMES.with(|s| *s.borrow_mut() = saved);
+        }
+    }
+    let saved = FRAMES.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let _restore = Restore(saved);
     for f in list.into_iter().rev() {
         f();
     }
@@ -61,6 +75,10 @@ pub(crate) struct RegionInner {
     items: Signal<Vec<(String, View)>>,
     next_key: Cell<u64>,
     content: RefCell<Option<Content>>,
+    // Cleanups, die an der Region selbst hängen (z. B. show-Effekt).
+    lifetime: Frame,
+    // Zähler für verschachtelte set/clear-Aufrufe.
+    generation: Cell<u64>,
 }
 
 impl Drop for RegionInner {
@@ -73,6 +91,7 @@ impl Drop for RegionInner {
             c.scope.dispose();
             run_cleanups(c.cleanups);
         }
+        run_cleanups(self.lifetime.clone());
     }
 }
 
@@ -85,6 +104,8 @@ impl Region {
             items: signal(Vec::new()),
             next_key: Cell::new(0),
             content: RefCell::new(None),
+            lifetime: Rc::new(RefCell::new(Vec::new())),
+            generation: Cell::new(0),
         });
         if let Some(frame) = current_frame() {
             let weak: Weak<RegionInner> = Rc::downgrade(&inner);
@@ -100,6 +121,14 @@ impl Region {
     pub fn view(&self) -> View {
         each_signal(self.inner.items.clone())
     }
+    fn next_generation(&self) -> u64 {
+        let g = self.inner.generation.get().wrapping_add(1);
+        self.inner.generation.set(g);
+        g
+    }
+    fn push_lifetime(&self, f: impl FnOnce() + 'static) {
+        self.inner.lifetime.borrow_mut().push(Box::new(f));
+    }
     /// Inhalt ersetzen. `build` läuft in einem frischen Lumen-`Scope` und
     /// einem frischen Cleanup-Rahmen (Effekte, `on_cleanup`, `alive()` und
     /// Bindungen gehören dem neuen Inhalt). Danach wird der alte Inhalt
@@ -107,26 +136,56 @@ impl Region {
     /// laufenden Effekt aufgerufen; dann direkt nach dessen Ende).
     pub fn set(&self, build: impl FnOnce() -> View) {
         let old = self.inner.content.borrow_mut().take();
+        let my_gen = self.next_generation();
         let scope = Scope::new();
         let frame: Frame = Rc::new(RefCell::new(Vec::new()));
-        let guard = FrameGuard::push(frame.clone());
         let key = format!("r-{}", self.inner.next_key.get());
         self.inner.next_key.set(self.inner.next_key.get() + 1);
-        // Rahmen und Scope umfassen auch das Setzen des Signals: Lumen baut
-        // die neuen Zeilen (und deren Bindungs-Effekte) synchron dabei.
-        scope.run(|| {
+        // Scope umfasst build und das Setzen des Signals (Lumen baut die
+        // neuen Zeilen samt Bindungs-Effekten synchron dabei). Der Rahmen
+        // gilt nur für build; fremde, durch das Signal ausgelöste Effekte
+        // sollen nicht am neuen Inhalt andocken.
+        let view = scope.run(|| {
+            let guard = FrameGuard::push(frame.clone());
             let view = build();
-            self.inner.items.set_always(vec![(key, view)]);
+            drop(guard);
+            view
         });
-        drop(guard);
-        // Neuen Inhalt zuerst merken, damit Cleanups erneut `set` rufen können.
+        // Reentranter set/clear während build(): verdrängten Inhalt
+        // übernehmen und später regulär mit Cleanups entsorgen.
+        let mut displaced = Vec::new();
+        if self.inner.generation.get() != my_gen {
+            if let Some(c) = self.inner.content.borrow_mut().take() {
+                displaced.push(c);
+            }
+        }
+        // Alte/verdrängte Scopes vor dem Signal-Set entsorgen, damit keine
+        // alten Bindungs-Effekte mehr laufen, während neue Zeilen bauen.
+        if let Some(c) = &old {
+            c.scope.dispose();
+        }
+        for c in &displaced {
+            c.scope.dispose();
+        }
+        let signal_scope = scope.clone();
+        // Neuen Inhalt vor dem Signal-Set merken, damit reentrante set/clear
+        // aus Effekten den neuen Inhalt sehen und dessen Cleanups laufen.
         *self.inner.content.borrow_mut() = Some(Content {
             scope,
             cleanups: frame,
         });
-        if let Some(old) = old {
-            old.scope.dispose();
-            run_cleanups(old.cleanups);
+        let gen_before_signal = self.inner.generation.get();
+        signal_scope.run(|| {
+            self.inner.items.set_always(vec![(key, view)]);
+        });
+        // Hat ein Effekt während des Signal-Sets erneut set/clear gerufen,
+        // gehört der Slot jetzt dem inneren Aufruf (dieser hat unseren
+        // Inhalt bereits regulär entsorgt).
+        let _reentrant_signal = self.inner.generation.get() != gen_before_signal;
+        // Cleanups erst nach dem Entfernen des alten Inhalts; der neue
+        // Inhalt steht bereits im Slot, falls ein Cleanup erneut `set` ruft.
+        for c in displaced.into_iter().chain(old.into_iter()) {
+            run_cleanups(c.cleanups);
         }
     }
     /// Kurzform für `set(|| v)`.
@@ -135,12 +194,16 @@ impl Region {
     }
     /// Inhalt entfernen und aufräumen.
     pub fn clear(&self) {
+        self.next_generation();
         let old = self.inner.content.borrow_mut().take();
+        if let Some(c) = &old {
+            c.scope.dispose();
+        }
         self.inner.items.set_always(Vec::new());
         if let Some(old) = old {
-            old.scope.dispose();
             run_cleanups(old.cleanups);
         }
+        run_cleanups(self.inner.lifetime.clone());
     }
 }
 
@@ -192,13 +255,32 @@ pub fn effect(f: impl FnMut() + 'static) {
     }
 }
 
+#[cfg(test)]
+fn defer_rebuild(f: impl FnOnce() + 'static) {
+    // Nativ gibt es keinen Microtask; Tests bauen synchron in einem
+    // Wegwerf-Effekt neu, damit Builder-Signale nicht am äußeren Effekt hängen.
+    let mut f = Some(f);
+    let handle = Effect::new(move || {
+        if let Some(f) = f.take() {
+            f();
+        }
+    });
+    drop(handle);
+}
+
+#[cfg(not(test))]
+fn defer_rebuild(f: impl FnOnce() + 'static) {
+    crate::core::dom::defer(f);
+}
+
 /// Bereich, der sich bei jeder Änderung von `sig` neu baut. Der erste Bau ist
 /// synchron und läuft VOR dem Effekt, damit Signal-Lesungen im Builder nicht
 /// vom Effekt verfolgt werden; spätere Bauten über `dom::defer`. Der Effekt
 /// gehört dem aktuellen Inhalt.
 pub fn show<T: Clone + PartialEq + 'static>(sig: &Signal<T>, build: impl Fn(T) -> View + 'static) -> View {
     let region = Region::new();
-    let alive_tok = alive();
+    let flag = Rc::new(Cell::new(true));
+    let alive_tok = Alive(flag.clone());
     let build: Rc<dyn Fn(T) -> View> = Rc::new(build);
     let weak = Rc::downgrade(&region.inner);
     let pending: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
@@ -210,6 +292,7 @@ pub fn show<T: Clone + PartialEq + 'static>(sig: &Signal<T>, build: impl Fn(T) -
         region.set(move || b(initial));
     }
     let mut first = true;
+    let keep = region.clone();
     {
         let sig = sig.clone();
         let alive_tok = alive_tok.clone();
@@ -217,7 +300,9 @@ pub fn show<T: Clone + PartialEq + 'static>(sig: &Signal<T>, build: impl Fn(T) -
         let pending = pending.clone();
         let scheduled = scheduled.clone();
         let build = build.clone();
-        effect(move || {
+        let handle = Effect::new(move || {
+            // Starke Region-Referenz: die Region lebt so lange wie der Effekt.
+            let _keep = &keep;
             let val = sig.get();
             if first {
                 first = false;
@@ -232,7 +317,7 @@ pub fn show<T: Clone + PartialEq + 'static>(sig: &Signal<T>, build: impl Fn(T) -
             let alive_tok = alive_tok.clone();
             let weak = weak.clone();
             let build = build.clone();
-            crate::core::dom::defer(move || {
+            defer_rebuild(move || {
                 scheduled.set(false);
                 let Some(inner) = weak.upgrade() else {
                     pending.borrow_mut().take();
@@ -248,6 +333,10 @@ pub fn show<T: Clone + PartialEq + 'static>(sig: &Signal<T>, build: impl Fn(T) -
                 Region { inner }.set(move || build(val));
             });
         });
+        // Effekt-Handle und Alive-Token hängen an der Region selbst, nicht
+        // am zufällig aktiven Cleanup-Rahmen.
+        region.push_lifetime(move || drop(handle));
+        region.push_lifetime(move || flag.set(false));
     }
     region.view()
 }
@@ -446,5 +535,159 @@ mod tests {
         let r = ran.clone();
         on_cleanup(move || r.set(true));
         assert!(!ran.get());
+    }
+
+    fn items_of(view: &View) -> Vec<(String, View)> {
+        match view {
+            View::KeyedList(sig) => sig.get_untracked(),
+            _ => panic!("show liefert KeyedList"),
+        }
+    }
+
+    #[test]
+    fn show_haelt_region_am_leben_und_baut_neu() {
+        let driver = signal(0u32);
+        let builds = Rc::new(Cell::new(0u32));
+        let view = show(&driver, {
+            let builds = builds.clone();
+            move |v| {
+                builds.set(builds.get() + 1);
+                View::Text(format!("wert-{v}"))
+            }
+        });
+        assert_eq!(builds.get(), 1);
+        let items = items_of(&view);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, "r-0");
+        driver.set(1);
+        assert_eq!(builds.get(), 2);
+        let items = items_of(&view);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, "r-1");
+    }
+
+    #[test]
+    fn show_builder_verfolgt_fremdes_signal_auch_nach_neubau_nicht() {
+        let driver = signal(0u32);
+        let foreign = signal(0u32);
+        let builds = Rc::new(Cell::new(0u32));
+        let _view = show(&driver, {
+            let foreign = foreign.clone();
+            let builds = builds.clone();
+            move |_| {
+                let _ = foreign.get();
+                builds.set(builds.get() + 1);
+                View::Text("x".into())
+            }
+        });
+        assert_eq!(builds.get(), 1);
+        driver.set(1);
+        assert_eq!(builds.get(), 2);
+        foreign.set(1);
+        assert_eq!(builds.get(), 2);
+    }
+
+    #[test]
+    fn show_region_stirbt_mit_aeusserem_inhalt() {
+        let outer = Region::new();
+        let driver = signal(0u32);
+        let builds = Rc::new(Cell::new(0u32));
+        outer.set({
+            let builds = builds.clone();
+            let driver = driver.clone();
+            move || {
+                let b = builds.clone();
+                show(&driver, move |_| {
+                    b.set(b.get() + 1);
+                    View::Text("x".into())
+                });
+                View::Text("aussen".into())
+            }
+        });
+        assert_eq!(builds.get(), 1);
+        driver.set(1);
+        assert_eq!(builds.get(), 2);
+        outer.clear();
+        driver.set(2);
+        assert_eq!(builds.get(), 2);
+    }
+
+    #[test]
+    fn reentrant_set_waehrend_build_entsorgt_verdraengten_inhalt() {
+        let region = Region::new();
+        let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let log = log.clone();
+            let r = region.clone();
+            region.set(move || {
+                log.borrow_mut().push("outer-build");
+                let log2 = log.clone();
+                r.set(move || {
+                    log2.borrow_mut().push("inner-build");
+                    let l = log2.clone();
+                    on_cleanup(move || l.borrow_mut().push("inner-cleanup"));
+                    View::Text("innen".into())
+                });
+                let l = log.clone();
+                on_cleanup(move || l.borrow_mut().push("outer-cleanup"));
+                View::Text("aussen".into())
+            });
+        }
+        assert_eq!(
+            &*log.borrow(),
+            &["outer-build", "inner-build", "inner-cleanup"]
+        );
+        assert_eq!(region.inner.items.get_untracked().len(), 1);
+        region.clear();
+        assert_eq!(
+            &*log.borrow(),
+            &[
+                "outer-build",
+                "inner-build",
+                "inner-cleanup",
+                "outer-cleanup"
+            ]
+        );
+    }
+
+    #[test]
+    fn cleanups_laufen_ohne_umgebenden_rahmen() {
+        let region = Region::new();
+        let slot: Rc<RefCell<Option<Alive>>> = Rc::new(RefCell::new(None));
+        let frame: Frame = Rc::new(RefCell::new(Vec::new()));
+        let _g = FrameGuard::push(frame.clone());
+        {
+            let slot = slot.clone();
+            region.set(move || {
+                let slot = slot.clone();
+                on_cleanup(move || {
+                    *slot.borrow_mut() = Some(alive());
+                });
+                View::Empty
+            });
+        }
+        region.clear();
+        let token = slot.borrow_mut().take().expect("alive im Cleanup");
+        assert!(token.get());
+        run_cleanups(frame);
+        assert!(token.get());
+    }
+
+    #[test]
+    fn signal_set_zeigt_fremden_effekten_nicht_den_neuen_rahmen() {
+        let region = Region::new();
+        let tokens: Rc<RefCell<Vec<Alive>>> = Rc::new(RefCell::new(Vec::new()));
+        let _handle = Effect::new({
+            let items = region.inner.items.clone();
+            let tokens = tokens.clone();
+            move || {
+                let _ = items.get();
+                tokens.borrow_mut().push(alive());
+            }
+        });
+        region.set(|| View::Text("a".into()));
+        let first_set_token = tokens.borrow().last().cloned().expect("Effekt lief");
+        region.set(|| View::Text("b".into()));
+        assert!(first_set_token.get());
     }
 }
