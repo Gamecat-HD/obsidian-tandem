@@ -46,6 +46,15 @@ fn utf16_units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+/// Lebt die Vault-Ansicht noch und ist `ed` noch der aktive Editor?
+fn is_current(ctx: &VaultCtx, ed: &Rc<EditorState>) -> bool {
+    ctx.alive.get()
+        && ctx
+            .current_ed()
+            .map(|cur| Rc::ptr_eq(&cur, ed))
+            .unwrap_or(false)
+}
+
 /// `resolveLinkTarget(target)` (app.js 3397-3406).
 fn resolve_target(ctx: &VaultCtx, doc_path: &str, target: &str) -> Option<Value> {
     let t = target.strip_prefix("./").unwrap_or(target);
@@ -104,11 +113,14 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
     let preview_region = Region::new();
     let preview_id = dom::uid("vault-preview");
 
-    // --- Linkauflösung für die Vorschau
+    // --- Linkauflösung für die Vorschau (Pfad live aus ctx.doc, z. B. nach Umbenennen)
     let ctx_resolve = ctx.clone();
-    let doc_path_resolve = doc_path.clone();
     let resolve_cb: Rc<dyn Fn(&str) -> Option<Value>> = Rc::new(move |target: &str| {
-        resolve_target(&ctx_resolve, &doc_path_resolve, target)
+        let current_path = ctx_resolve
+            .current_doc()
+            .map(|d| d.path)
+            .unwrap_or_default();
+        resolve_target(&ctx_resolve, &current_path, target)
     });
 
     // --- setMode(mode, init)
@@ -192,9 +204,15 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
         let unsaved_hidden = unsaved_hidden.clone();
         let ctx_u = ctx.clone();
         Rc::new(move || {
+            if !ctx_u.alive.get() {
+                return;
+            }
             let Some(ed_u) = weak.upgrade() else {
                 return;
             };
+            if !is_current(&ctx_u, &ed_u) {
+                return;
+            }
             let dirty = ed_u.is_dirty();
             ed_u.update_dirty_signal();
             unsaved_hidden.set(!dirty);
@@ -231,10 +249,14 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
         let weak = weak.clone();
         let set_mode = set_mode_rc.clone();
         let update_dirty = update_dirty.clone();
+        let ctx_a = ctx.clone();
         Rc::new(move |next: String| {
             let Some(ed_a) = weak.upgrade() else {
                 return;
             };
+            if !is_current(&ctx_a, &ed_a) {
+                return;
+            }
             let Some(ta) = ta_el() else {
                 *ed_a.saved.borrow_mut() = next.clone();
                 ed_a.text.set(next);
@@ -297,6 +319,9 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
                 let Some(ed_s) = weak.upgrade() else {
                     return false;
                 };
+                if !is_current(&ctx_s, &ed_s) {
+                    return false;
+                }
                 if ed_s.saving.get() {
                     return false;
                 }
@@ -328,6 +353,9 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
                     },
                 )
                 .await;
+                if !is_current(&ctx_s, &ed_s) {
+                    return false;
+                }
                 let out = match result {
                     Ok(r) => {
                         if let Some(v) = r.get("version") {
@@ -357,19 +385,26 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
                     }
                     Err(ex) => {
                         if ex.status == 409 {
-                            conflict::conflict_dialog(
+                            let out = conflict::conflict_dialog(
                                 &ctx_s,
                                 ed_s.clone(),
                                 text,
                                 ex.data.clone(),
                                 adopt_text.clone(),
                             )
-                            .await
+                            .await;
+                            if !is_current(&ctx_s, &ed_s) {
+                                return false;
+                            }
+                            out
                         } else {
                             false
                         }
                     }
                 };
+                if !is_current(&ctx_s, &ed_s) {
+                    return false;
+                }
                 ed_s.saving.set(false);
                 ed_s.read_only.set(false);
                 update_dirty();
@@ -416,9 +451,20 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
     };
     *ctx.ed_keys.borrow_mut() = Some(ed_keys);
 
-    // --- Textarea
-    let esc_armed: Rc<Cell<bool>> = Rc::new(Cell::new(false));
-    let mut ta_builder = el("textarea")
+    // --- Textarea (wird im file_pane-Rahmen gebaut, damit Handler-Cleanup greift)
+    let weak_ta = weak.clone();
+    let ed_ta = ed.clone();
+    let doc_path_ta = doc_path.clone();
+    let update_dirty_ta = update_dirty.clone();
+    let ta_hidden_ta = ta_hidden.clone();
+    let build_ta = move || -> View {
+        let weak = weak_ta;
+        let ed = ed_ta;
+        let doc_path = doc_path_ta;
+        let update_dirty = update_dirty_ta;
+        let ta_hidden = ta_hidden_ta;
+        let esc_armed: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let mut ta_builder = el("textarea")
         .attr("id", EDITOR_TA_ID)
         .class("editor")
         .attr(
@@ -541,6 +587,8 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
                 esc_armed.set(false);
             })
             .build()
+        };
+        ta_view
     };
 
     // --- Vorschau
@@ -563,6 +611,9 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
                 let Some(ed_r) = weak.upgrade() else {
                     return;
                 };
+                if !is_current(&ctx_r, &ed_r) {
+                    return;
+                }
                 let cur = ta_value(&ed_r);
                 let saved = ed_r.saved.borrow().clone();
                 if cur != saved {
@@ -574,6 +625,9 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
                     )
                     .await;
                     if !ok {
+                        return;
+                    }
+                    if !is_current(&ctx_r, &ed_r) {
                         return;
                     }
                 }
@@ -602,14 +656,6 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
             .child(reload_view)
             .build()
     };
-
-    // --- Körper
-    let body = el("div")
-        .class("file-body")
-        .child(live_note)
-        .child(ta_view)
-        .child(preview_view)
-        .build();
 
     // --- Kopf: ungespeichert, Bearbeiten/Vorschau, Speichern
     let unsaved = el("span")
@@ -723,7 +769,16 @@ pub fn render_editor(ctx: &VaultCtx, d: Value, plain_text: bool) {
     };
     let head = doc::file_head(ctx, Some(extra), menu_items);
 
-    ctx.file_pane.set(move || fragment(vec![head, body]));
+    ctx.file_pane.set(move || {
+        let ta_view = build_ta();
+        let body = el("div")
+            .class("file-body")
+            .child(live_note)
+            .child(ta_view)
+            .child(preview_view)
+            .build();
+        fragment(vec![head, body])
+    });
     doc::render_online_chips(ctx);
 
     // --- Startmodus: gemerkt, auf Touch-Geräten Vorschau
@@ -758,7 +813,8 @@ pub fn jump_to_line(ctx: &VaultCtx) {
         return;
     };
     if ed.mode.get_untracked() == "preview" {
-        if let Some(f) = ed.set_mode.borrow().clone() {
+        let set_mode = ed.set_mode.borrow().clone();
+        if let Some(f) = set_mode {
             f("edit".to_string(), true);
         }
     }
