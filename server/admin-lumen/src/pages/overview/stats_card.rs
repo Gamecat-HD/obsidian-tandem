@@ -71,6 +71,10 @@ pub fn hour_buckets(s: &Value) -> HourBuckets {
             continue;
         }
         let a = p.f("ts");
+        // JS: Math.min/Math.max mit NaN -> ov NaN -> kein Beitrag.
+        if !a.is_finite() {
+            continue;
+        }
         let b = a + dur;
         // Auf die Stunden verteilen, die der Punkt abdeckt (app.js 1410-1414).
         for (i, bucket) in buckets.iter_mut().enumerate() {
@@ -142,10 +146,21 @@ pub fn overview_stats_card(s: &Value) -> View {
         })
         .collect();
 
+    // JS `Number(null)` = 0; fehlendes Feld bleibt NaN -> "–".
+    let bytes_in = if matches!(t.get("bytesIn"), Some(Value::Null)) {
+        0.0
+    } else {
+        t.f("bytesIn")
+    };
+    let bytes_out = if matches!(t.get("bytesOut"), Some(Value::Null)) {
+        0.0
+    } else {
+        t.f("bytesOut")
+    };
     let traffic_sub = format!(
         "{} rein · {} raus",
-        fmt_bytes(t.f("bytesIn")),
-        fmt_bytes(t.f("bytesOut"))
+        fmt_bytes(bytes_in),
+        fmt_bytes(bytes_out)
     );
     let rtt_sub = k.rtt_now.as_ref().map(|n| format!("jetzt {n}"));
     let active_label = if active_names.len() == 1 {
