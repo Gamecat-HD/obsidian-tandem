@@ -129,18 +129,18 @@ pub fn view(query: String) -> View {
     let loader = Loader::new("Das Protokoll", move || {
         let ctx = loader_ctx.clone();
         let update_foot = loader_update.clone();
-        let gen = loader_gen.clone();
+        let r#gen = loader_gen.clone();
         let alive_tok = loader_alive.clone();
-        let my_gen = gen.get().wrapping_add(1);
-        gen.set(my_gen);
+        let my_gen = r#gen.get().wrapping_add(1);
+        r#gen.set(my_gen);
         Box::pin(async move {
             let filter = ctx.filter_snapshot();
             let page = fetch_page(&filter, None).await?;
-            if !alive_tok.get() || my_gen != gen.get() {
+            if !alive_tok.get() || my_gen != r#gen.get() {
                 return Ok(View::Empty);
             }
             load_users(true).await;
-            if !alive_tok.get() || my_gen != gen.get() {
+            if !alive_tok.get() || my_gen != r#gen.get() {
                 return Ok(View::Empty);
             }
             ctx.replace_page(page);

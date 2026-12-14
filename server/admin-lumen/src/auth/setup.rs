@@ -152,7 +152,7 @@ fn password_input(id: &str, value: Signal<String>) -> View {
 }
 
 /// Schritt 1: Passwort setzen (nach erfolgreichem `setup/check`).
-fn show_setup_step1(code: String, info: Value, gen: u64) {
+fn show_setup_step1(code: String, info: Value, r#gen: u64) {
     let user_id = info.s("user");
     let staged_hint = if info.b("staged") {
         Some(" · schon begonnen, der Schlüssel bleibt gleich")
@@ -221,7 +221,7 @@ fn show_setup_step1(code: String, info: Value, gen: u64) {
                         },
                     )
                     .await;
-                    if gen != current_gen() {
+                    if r#gen != current_gen() {
                         return;
                     }
                     match result {
@@ -326,7 +326,7 @@ fn secret_groups(secret: &str) -> String {
 
 /// Schritt 2: QR-Code/Schlüssel zeigen und Code bestätigen (`showSetupStep2`).
 fn show_setup_step2(code: String, r: Value) {
-    let gen = next_gen();
+    let r#gen = next_gen();
     let err = signal(String::new());
     let totp = signal(String::new());
     let submit = Btn::new("Einrichtung abschließen");
@@ -451,7 +451,7 @@ fn show_setup_step2(code: String, r: Value) {
                         },
                     )
                     .await;
-                    if gen != current_gen() {
+                    if r#gen != current_gen() {
                         return;
                     }
                     match result {
@@ -540,7 +540,7 @@ fn show_setup_step2(code: String, r: Value) {
 
 /// Einrichtungsablauf für `code` anzeigen.
 pub fn show_setup(code: String) {
-    let gen = next_gen();
+    let r#gen = next_gen();
     show_overlay(
         el("div")
             .class("auth")
@@ -562,11 +562,11 @@ pub fn show_setup(code: String) {
             },
         )
         .await;
-        if gen != current_gen() {
+        if r#gen != current_gen() {
             return;
         }
         match result {
-            Ok(info) => show_setup_step1(code, info, gen),
+            Ok(info) => show_setup_step1(code, info, r#gen),
             Err(ex) => {
                 if ex.status == 400 || ex.status == 404 {
                     setup_invalid(None);

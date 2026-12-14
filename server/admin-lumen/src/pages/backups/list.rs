@@ -32,9 +32,9 @@ pub fn list_view() -> View {
     let gen_load = Rc::new(Cell::new(0u64));
     let loader = Loader::new("Die Liste der Sicherungen", move || {
         let state = state_load.clone();
-        let gen = gen_load.clone();
-        let my = gen.get().wrapping_add(1);
-        gen.set(my);
+        let r#gen = gen_load.clone();
+        let my = r#gen.get().wrapping_add(1);
+        r#gen.set(my);
         Box::pin(async move {
             let r = api(
                 "backups",
@@ -44,7 +44,7 @@ pub fn list_view() -> View {
                 },
             )
             .await?;
-            if gen.get() != my {
+            if r#gen.get() != my {
                 // Der Loader verwirft diese Antwort anhand seiner Seq.
                 return Ok::<View, ApiError>(fragment(Vec::<View>::new()));
             }

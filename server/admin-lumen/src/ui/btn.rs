@@ -130,15 +130,15 @@ impl Btn {
         let old = COPY_OLD
             .with(|m| m.borrow().get(&id).map(|(o, _)| o.clone()))
             .unwrap_or_else(|| self.label.get_untracked());
-        let gen = next_copy_gen();
+        let r#gen = next_copy_gen();
         COPY_OLD.with(|m| {
-            m.borrow_mut().insert(id.clone(), (old.clone(), gen));
+            m.borrow_mut().insert(id.clone(), (old.clone(), r#gen));
         });
         self.label.set_always(if ok { "Kopiert" } else { "Nicht möglich" }.to_string());
         let btn = self.clone();
         dom::set_timeout(1600, move || {
             let current = COPY_OLD.with(|m| m.borrow().get(&id).map(|(_, g)| *g));
-            if current != Some(gen) {
+            if current != Some(r#gen) {
                 return;
             }
             COPY_OLD.with(|m| {
