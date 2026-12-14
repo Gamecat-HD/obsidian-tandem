@@ -246,21 +246,27 @@ fn device_row(d: &Value) -> View {
             el("td")
                 .class("num")
                 .class("hide-sm")
-                .child(fmt_bytes(num_or(d, "bytesIn")))
+                .child(fmt_bytes(d.f("bytesIn")))
                 .build(),
         )
         .child(
             el("td")
                 .class("num")
                 .class("hide-sm")
-                .child(fmt_bytes(num_or(d, "bytesOut")))
+                .child(fmt_bytes(d.f("bytesOut")))
                 .build(),
         )
         .child(el("td").class("num").child(fmt_num(d.f("updates"))).build())
         .child(
             el("td")
                 .class("hide-sm")
-                .child(time_el(d.f("since"), TimeOpts::default()))
+                .child(time_el(
+                    d.f("since"),
+                    TimeOpts {
+                        rel: true,
+                        ..Default::default()
+                    },
+                ))
                 .build(),
         )
         .child(el("td").child(opened).build())
@@ -358,7 +364,13 @@ fn recent_row(r: &Value, spaces: &[Value]) -> View {
         )
         .child(
             el("td")
-                .child(time_el(r.f("updated"), TimeOpts::default()))
+                .child(time_el(
+                    r.f("updated"),
+                    TimeOpts {
+                        rel: true,
+                        ..Default::default()
+                    },
+                ))
                 .build(),
         )
         .build()
