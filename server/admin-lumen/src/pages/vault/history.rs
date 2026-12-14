@@ -226,7 +226,9 @@ async fn fill(st: Rc<HistState>) {
         .set(|| el("p").class("dim").child(placeholder).build());
 
     if mode == "snapshots" {
-        let items = if let Some(cached) = st.snaps.borrow().clone() {
+        // Borrow vor dem `if let` beenden, sonst hält der Ref den `else`-Zweig fest.
+        let cached = st.snaps.borrow().clone();
+        let items = if let Some(cached) = cached {
             cached
         } else {
             let path = format!(
@@ -314,7 +316,8 @@ async fn fill(st: Rc<HistState>) {
             fragment(views)
         });
     } else {
-        let items = if let Some(cached) = st.backups.borrow().clone() {
+        let cached = st.backups.borrow().clone();
+        let items = if let Some(cached) = cached {
             cached
         } else {
             match api(
@@ -494,7 +497,10 @@ async fn md_view(
     let legend = legend_old.to_string();
     let vm_c = vm;
     st.view_region.set(move || {
-        let tools = view_seg(&st_c);
+        let tools = el("div")
+            .class("view-tools")
+            .child(view_seg(&st_c))
+            .build();
         if vm_c == "diff" {
             let add = match (editor_text(&st_c), loaded_at(&st_c)) {
                 (Some(_), Some(t)) => format!("+ Editor (geladen {})", t),
@@ -805,6 +811,9 @@ async fn restore_click(st: Rc<HistState>, ctl: DialogCtl) {
     {
         return;
     }
+    if !st.ctx.alive.get() {
+        return;
+    }
     match selected {
         Selected::Snap { s, .. } => {
             let path = format!(
@@ -821,7 +830,7 @@ async fn restore_click(st: Rc<HistState>, ctl: DialogCtl) {
                 },
             )
             .await;
-            if res.is_err() {
+            if res.is_err() || !st.ctx.alive.get() {
                 return;
             }
             ctl.close(Some("true".to_string()));
@@ -860,6 +869,9 @@ async fn restore_click(st: Rc<HistState>, ctl: DialogCtl) {
             let Some(res) = restore_dialog(args).await else {
                 return;
             };
+            if !st.ctx.alive.get() {
+                return;
+            }
             let msg = if res.b("restored") {
                 "Stand aus der Sicherung wiederhergestellt"
             } else {
@@ -887,6 +899,9 @@ async fn restore_click(st: Rc<HistState>, ctl: DialogCtl) {
         }
     }
     crate::pages::vault::load::load_files(&st.ctx).await;
+    if !st.ctx.alive.get() {
+        return;
+    }
     if st
         .ctx
         .current_doc()
