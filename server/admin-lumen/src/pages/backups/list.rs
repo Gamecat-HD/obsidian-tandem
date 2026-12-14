@@ -17,6 +17,7 @@ use crate::ui::page::{empty_el, page, refocus, refresh_button, Loader};
 use crate::ui::widgets::{stat, time_el, TimeOpts};
 use lumen::{el, fragment, View};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
@@ -26,8 +27,14 @@ pub fn list_view() -> View {
     let state = ListState::new();
 
     let state_load = state.clone();
+    // Generationszähler: veraltete Ladevorgänge dürfen nach dem await keine
+    // Seiteneffekte mehr setzen (data/draft/content/Region).
+    let gen_load = Rc::new(Cell::new(0u64));
     let loader = Loader::new("Die Liste der Sicherungen", move || {
         let state = state_load.clone();
+        let gen = gen_load.clone();
+        let my = gen.get().wrapping_add(1);
+        gen.set(my);
         Box::pin(async move {
             let r = api(
                 "backups",
@@ -37,6 +44,10 @@ pub fn list_view() -> View {
                 },
             )
             .await?;
+            if gen.get() != my {
+                // Der Loader verwirft diese Antwort anhand seiner Seq.
+                return Ok::<View, ApiError>(fragment(Vec::<View>::new()));
+            }
             let data = if r.is_null() { json!({}) } else { r };
             *state.data.borrow_mut() = data.clone();
             *state.draft.borrow_mut() = super::ctx::draft_from_settings(&data.o("settings"));
