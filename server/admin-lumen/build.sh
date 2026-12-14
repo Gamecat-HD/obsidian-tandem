@@ -35,7 +35,7 @@ echo "==> cargo build (wasm32, release)"
 cargo build --lib --release --target wasm32-unknown-unknown
 
 echo "==> wasm-bindgen"
-wasm-bindgen --target web --no-typescript --out-dir dist --out-name admin target/wasm32-unknown-unknown/release/tandem_admin_lumen.wasm
+wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir dist --out-name admin target/wasm32-unknown-unknown/release/tandem_admin_lumen.wasm
 
 echo "==> wasm-opt (optional)"
 if command -v wasm-opt >/dev/null 2>&1; then
@@ -53,6 +53,12 @@ for css in styles/*.css; do
 done
 
 cp index.html boot.js dist/
+
+# Nur Info: gzip-Größe der WASM-Datei ausgeben, falls gzip vorhanden ist.
+if command -v gzip >/dev/null 2>&1; then
+    gzip_groesse="$(gzip -c dist/admin_bg.wasm | wc -c | tr -d ' ')"
+    echo "gzip-Größe von dist/admin_bg.wasm: ${gzip_groesse} Bytes (nur Info)"
+fi
 
 echo "Fertig. Ergebnis in dist/:"
 ls -lh dist
