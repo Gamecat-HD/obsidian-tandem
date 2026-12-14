@@ -15,6 +15,20 @@ use lumen::{el, fragment, View};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::rc::Rc;
+use wasm_bindgen::JsCast;
+use web_sys::HtmlInputElement;
+
+/// Cursor im Zahlenfeld ans Ende setzen: Lumen setzt nur das value-Attribut,
+/// daher die value-Property nach dem Repaint neu zuweisen (wie app.js `h()`).
+fn caret_to_end(id: &str) {
+    if let Some(el) = dom::by_id(id) {
+        if let Ok(input) = el.dyn_into::<HtmlInputElement>() {
+            let v = input.value();
+            input.set_value("");
+            input.set_value(&v);
+        }
+    }
+}
 
 /// Startwert eines Zahlenfelds: `String(draft[key] ?? 0)`.
 fn draft_num_text(draft: &Value, key: &str) -> String {
@@ -83,6 +97,7 @@ pub fn settings_form(
                 let n = n.floor().clamp(0.0, max as f64) as i64;
                 draft_set(&st, key, json!(n));
                 st.repaint_focus(Some(id));
+                caret_to_end(id);
             })
             .build();
         el("span")
