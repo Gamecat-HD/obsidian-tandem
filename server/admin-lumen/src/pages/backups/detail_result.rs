@@ -324,18 +324,19 @@ pub async fn recreate_vault(ctx: Rc<BackupCtx>, btn: Btn, sp: Value) {
             Err(_) => return,
         };
         // JS: loadSpaces(false).catch(() => bisherige Liste + neuer Eintrag).
-        // load_spaces schluckt Fehler als leere Liste, daher bei leerem
-        // Ergebnis den JS-Fallback selbst nachbauen.
-        let l = crate::state::load_spaces(false).await;
-        if l.is_empty() {
-            let mut cur = ctx.live.borrow().clone();
-            if !cur.iter().any(|x| x.s("id") == sp_id_busy) {
-                cur.push(json!({ "id": sp_id_busy.clone(), "name": sp_name }));
+        // try_load_spaces unterscheidet Fehler von einer erfolgreichen
+        // leeren Liste: nur bei Err den JS-Fallback selbst nachbauen.
+        let l = match crate::state::try_load_spaces(false).await {
+            Ok(l) => l,
+            Err(_) => {
+                let mut cur = ctx.live.borrow().clone();
+                if !cur.iter().any(|x| x.s("id") == sp_id_busy) {
+                    cur.push(json!({ "id": sp_id_busy.clone(), "name": sp_name }));
+                }
+                cur
             }
-            *ctx.live.borrow_mut() = cur;
-        } else {
-            *ctx.live.borrow_mut() = l;
-        }
+        };
+        *ctx.live.borrow_mut() = l;
         let r_obj = if r.is_null() { json!({}) } else { r };
         let entries = ctx
             .data
