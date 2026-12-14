@@ -1,8 +1,9 @@
 //! Personen, Geräte, Einladungen (app.js 1566-2073).
 //!
 //! `mod.rs` portiert `viewUsers` (app.js 1573-1645): Seitenrahmen „Personen“,
-//! Laden von Personen und Vaults über `core::state::load_users(false)`/
-//! `load_spaces(false)`, Sortierung (ich zuerst, dann `collate`), Suchfeld,
+//! Laden von Personen und Vaults über `crate::state::try_load_users(false)`/
+//! `try_load_spaces(false)` (Fehler gehen wie im JS an den Loader),
+//! Sortierung (ich zuerst, dann `collate`), Suchfeld,
 //! Filter-Segmente, Zähler, Personenliste und Anlegen-Ablauf.
 //! Die Geschwister-Module: `ctx` (gemeinsamer Zustand/Helfer, vollständig
 //! implementiert), `person` (Personenzeile + Löschen), `person_details`
@@ -25,7 +26,7 @@ use crate::core::region::{alive, Region};
 use crate::core::task::spawn;
 use crate::core::util::collate;
 use crate::pages::users::ctx::UsersCtx;
-use crate::state::{load_spaces, load_users};
+use crate::state::{try_load_spaces, try_load_users};
 use crate::ui::btn::{Btn, BtnOpts, Kind};
 use crate::ui::page::{empty_el, page, refresh_button, Loader};
 use lumen::{el, fragment, signal, View};
@@ -82,8 +83,10 @@ pub fn view(focus: Option<String>) -> View {
         let search_slot = search_slot_load.clone();
         let filter_slot = filter_slot_load.clone();
         Box::pin(async move {
-            // JS `await Promise.all([loadUsers(), loadSpaces()])`.
-            let (mut users, spaces) = LoadBoth::new().await;
+            // JS `await Promise.all([loadUsers(), loadSpaces()])` ohne
+            // `.catch`: Fehler propagiert in den Loader (Fehlerkarte mit
+            // „Erneut versuchen“), daher hier `?`.
+            let (mut users, spaces) = LoadBoth::new().await?;
             // JS-Sortierung: ich zuerst, sonst `coll.compare(name || id)`.
             users.sort_by(|a, b| {
                 let am = ctx::is_me(a);
@@ -409,20 +412,21 @@ fn focus_entry(id: &str) {
     }
 }
 
-/// Beide Lade-Anfragen parallel wie `Promise.all` (app.js 1619):
-/// `loadUsers()` und `loadSpaces()` ohne Cache.
+/// Beide Lade-Anfragen parallel wie `Promise.all` (app.js 1611):
+/// `loadUsers()` und `loadSpaces()` ohne Cache. Fehler werden wie im JS
+/// an den Loader weitergereicht (vorrangig der Fehler der Personen).
 struct LoadBoth {
-    users: Option<Pin<Box<dyn Future<Output = Vec<Value>>>>>,
-    spaces: Option<Pin<Box<dyn Future<Output = Vec<Value>>>>>,
-    users_res: Option<Vec<Value>>,
-    spaces_res: Option<Vec<Value>>,
+    users: Option<Pin<Box<dyn Future<Output = Result<Vec<Value>, ApiError>>>>>,
+    spaces: Option<Pin<Box<dyn Future<Output = Result<Vec<Value>, ApiError>>>>>,
+    users_res: Option<Result<Vec<Value>, ApiError>>,
+    spaces_res: Option<Result<Vec<Value>, ApiError>>,
 }
 
 impl LoadBoth {
     fn new() -> Self {
         Self {
-            users: Some(Box::pin(load_users(false))),
-            spaces: Some(Box::pin(load_spaces(false))),
+            users: Some(Box::pin(try_load_users(false))),
+            spaces: Some(Box::pin(try_load_spaces(false))),
             users_res: None,
             spaces_res: None,
         }
@@ -430,7 +434,7 @@ impl LoadBoth {
 }
 
 impl Future for LoadBoth {
-    type Output = (Vec<Value>, Vec<Value>);
+    type Output = Result<(Vec<Value>, Vec<Value>), ApiError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let users_ready = match self.users.as_mut() {
@@ -456,7 +460,11 @@ impl Future for LoadBoth {
             self.spaces_res = Some(v);
         }
         match (self.users_res.take(), self.spaces_res.take()) {
-            (Some(u), Some(s)) => Poll::Ready((u, s)),
+            (Some(u), Some(s)) => Poll::Ready(match (u, s) {
+                (Ok(u), Ok(s)) => Ok((u, s)),
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+            }),
             (u, s) => {
                 self.users_res = u;
                 self.spaces_res = s;
