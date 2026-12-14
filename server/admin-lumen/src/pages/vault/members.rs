@@ -22,7 +22,6 @@ use lumen::{el, signal, View};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use wasm_bindgen::JsCast;
 
 /// `state.me.user.id` wie im JS (`state.me && state.me.user ? .. : null`).
 fn current_me_id() -> Option<String> {
@@ -71,21 +70,24 @@ fn person_display(v: &Value) -> String {
     }
 }
 
-/// Refokus wie `refocus(filePane, 'add', filePane.querySelector('h2'))`.
-fn refocus_add() {
-    if !page::refocus("add") {
-        if let Some(h) = dom::query("#vault-tab-pane h2") {
-            if let Some(html_el) = h.dyn_ref::<web_sys::HtmlElement>() {
-                dom::focus_el(html_el, true);
-            }
-        }
+/// Refokus wie `refocus(filePane, 'add', filePane.querySelector('h2'))`:
+/// Suche und Rückfall nur in der Tab-Region (`#vault-tab-pane`), nicht in
+/// `#main`; bei toter Region gar nicht fokussieren (kein Fokus-Diebstahl auf
+/// einer neuen Seite).
+fn refocus_add(ctx: &VaultCtx) {
+    if !ctx.alive.get() {
+        return;
     }
+    let _ = page::refocus_in("#vault-tab-pane", "add", Some("#vault-tab-pane h2"));
 }
 
 /// `renderMembers()` (app.js 3833-3912): Mitgliederliste mit Rollenwechsel,
 /// Entfernen, Online-Zählern, „Person hinzufügen“ in `ctx.tab_pane`; nutzt
 /// `loadUsers`, `setMember`/`removeMember`, `commitSelect`, `roleSelect`.
 pub async fn render_members(ctx: &VaultCtx) {
+    if !ctx.alive.get() {
+        return;
+    }
     if dom::query("#vault-tab-pane .members-page").is_none() {
         ctx.tab_pane.set(|| page::loading_el(None));
     }
@@ -93,13 +95,20 @@ pub async fn render_members(ctx: &VaultCtx) {
     let info_error_missing = ctx.info_error.borrow().is_none();
     if info_missing && info_error_missing {
         load::load_info(ctx).await;
+        if !ctx.alive.get() {
+            return;
+        }
     }
     if ctx.not_found.get() {
         return;
     }
     let users_missing = ctx.users.borrow().is_none();
     if users_missing {
-        match get_quiet("users").await {
+        let users_result = get_quiet("users").await;
+        if !ctx.alive.get() {
+            return;
+        }
+        match users_result {
             Ok(v) => {
                 let l = list(&v);
                 *ctx.users.borrow_mut() = Some(l.clone());
@@ -109,15 +118,15 @@ pub async fn render_members(ctx: &VaultCtx) {
                 let retry_ctx = ctx.clone();
                 ctx.tab_pane.set(move || {
                     let retry_inner = retry_ctx.clone();
-                    let retry: Rc<dyn Fn()> = Rc::new(move || {
+                    let retry: Rc<dyn Fn() -> BoxFut<()>> = Rc::new(move || {
                         let c = retry_inner.clone();
-                        spawn(async move {
+                        Box::pin(async move {
                             load::reload(&c).await;
-                        });
+                        })
                     });
                     el("div")
                         .class("page")
-                        .child(page::error_el(
+                        .child(page::error_el_async(
                             "Personen konnten nicht geladen werden",
                             Some(&e),
                             Some(retry),
@@ -137,15 +146,15 @@ pub async fn render_members(ctx: &VaultCtx) {
         let retry_ctx = ctx.clone();
         ctx.tab_pane.set(move || {
             let retry_inner = retry_ctx.clone();
-            let retry: Rc<dyn Fn()> = Rc::new(move || {
+            let retry: Rc<dyn Fn() -> BoxFut<()>> = Rc::new(move || {
                 let c = retry_inner.clone();
-                spawn(async move {
+                Box::pin(async move {
                     load::reload(&c).await;
-                });
+                })
             });
             el("div")
                 .class("page")
-                .child(page::error_el(
+                .child(page::error_el_async(
                     "Mitglieder konnten nicht geladen werden",
                     info_err.as_ref(),
                     Some(retry),
@@ -169,6 +178,9 @@ pub async fn render_members(ctx: &VaultCtx) {
     ctx.tab_pane.set(move || {
         members_page(ctx_view, ms, users, member_ids, me_id, online_users)
     });
+    if !ctx.alive.get() {
+        return;
+    }
     if ms_empty {
         let _ = dom::focus("mem-add");
     }
@@ -246,7 +258,8 @@ fn members_page(
                             )
                             .await
                         };
-                        if cancelled {
+                        // Nach dem Dialog-Await abbrechen, wenn die Region tot ist.
+                        if cancelled || !ctxc.alive.get() {
                             Err(ApiError {
                                 status: 0,
                                 message: "abgebrochen".to_string(),
@@ -256,6 +269,23 @@ fn members_page(
                             match set_member(&spacec, &idc, &role, false).await {
                                 Err(e) => Err(e),
                                 Ok(_) => {
+                                    let suffix = if n_saved > 0 {
+                                        ". Die Geräte verbinden sich neu."
+                                    } else {
+                                        ""
+                                    };
+                                    // Toast ist global wie im JS; danach bei
+                                    // toter Region nichts mehr nachziehen.
+                                    toast(
+                                        &format!(
+                                            "{namec}: jetzt „{}“{suffix}",
+                                            role_label(&role)
+                                        ),
+                                        ToastKind::Ok,
+                                    );
+                                    if !ctxc.alive.get() {
+                                        return Ok(());
+                                    }
                                     // JS `m.role = role`: Stand in `ctx.info`
                                     // nachziehen, damit Neuzeichnungen stimmen.
                                     let mut slot = ctxc.info.borrow_mut();
@@ -274,18 +304,6 @@ fn members_page(
                                         }
                                     }
                                     drop(slot);
-                                    let suffix = if n_saved > 0 {
-                                        ". Die Geräte verbinden sich neu."
-                                    } else {
-                                        ""
-                                    };
-                                    toast(
-                                        &format!(
-                                            "{namec}: jetzt „{}“{suffix}",
-                                            role_label(&role)
-                                        ),
-                                        ToastKind::Ok,
-                                    );
                                     Ok(())
                                 }
                             }
@@ -343,6 +361,7 @@ fn members_page(
                         true,
                     )
                     .await
+                        && ctxc.alive.get()
                     {
                         btn.busy(None, async {
                             if remove_member(&spacec, &idc).await.is_ok() {
@@ -350,9 +369,18 @@ fn members_page(
                                     &format!("{namec} hat keinen Zugriff mehr"),
                                     ToastKind::Ok,
                                 );
+                                if !ctxc.alive.get() {
+                                    return;
+                                }
                                 load::load_info(&ctxc).await;
+                                if !ctxc.alive.get() {
+                                    return;
+                                }
                                 render_members(&ctxc).await;
-                                refocus_add();
+                                if !ctxc.alive.get() {
+                                    return;
+                                }
+                                refocus_add(&ctxc);
                             }
                         })
                         .await;
@@ -515,9 +543,18 @@ fn members_page(
                                 ),
                                 ToastKind::Ok,
                             );
+                            if !ctxc.alive.get() {
+                                return;
+                            }
                             load::load_info(&ctxc).await;
+                            if !ctxc.alive.get() {
+                                return;
+                            }
                             render_members(&ctxc).await;
-                            refocus_add();
+                            if !ctxc.alive.get() {
+                                return;
+                            }
+                            refocus_add(&ctxc);
                         }
                     })
                     .await;
