@@ -40,4 +40,12 @@ describe("inkDoc", () => {
 		applyInkFile(d, ink([s("c")]), undefined);
 		expect(parseInk(encodeInkDoc(d)!).order).toEqual(["a", "b", "c"]);
 	});
+	it("Schnellpfad für angehängte Striche und Fehler bei defektem JSON", () => {
+		const base = ink([s("a"), s("b")]);
+		const d = new Y.Doc();
+		applyInkFile(d, base, undefined);
+		applyInkFile(d, ink([s("a"), s("b"), s("c"), s("d")]), base);
+		expect(parseInk(encodeInkDoc(d)!).order).toEqual(["a", "b", "c", "d"]);
+		expect(() => applyInkFile(d, base.slice(0, -4) + ',\n{"id":"broken"\n]}\n', base)).toThrow();
+	});
 });

@@ -1,5 +1,16 @@
 # Änderungen
 
+## 0.10.2
+
+- **Plugin deutlich schneller:**
+  - **Lokaler Speicher (`LocalStore` / `DocManager`):** Schlüsselbestand beim Öffnen im RAM (0 IndexedDB-Transaktionen bei fehlenden Docs), gebündelte Schreib-Transaktionen, kein doppeltes Kodieren/Speichern beim Entladen, und `based`-Cache + gebündeltes `hasBaseMany()` beim Start-Scan.
+  - **Massen-Upload & Erstabgleich:** 64 parallele Notiz-Abgleiche (vorher 16), sofortiges Hochladen neuer lokaler Klartext-Notizen ohne leeres Step1/Step2-Warten und ohne Mehrfach-Lesen, gebündeltes `binder.refresh()`. Im 40-ms-Benchmark sinkt der Upload-Nachlauf bei 500 Notizen von 2,0 s auf 0,2 s und der Erstabgleich von 3,5 s auf 1,4 s.
+  - **VaultIndex:** Einzeldatei-Umbenennen/-Löschen in O(1) statt linearem Scan über alle Einträge.
+  - **Editor, Blame & Präsenz:** `hiddenCarets` ohne Layout-Reflow im Fließtext, `Intl.DateTimeFormat`- und Tooltip-Cache in Blame, fremde Cursor-Bewegungen invalidieren `AuthorLookup` nicht mehr, kein 1,5-s-Leerlauf-Polling in `Presence`, gecachter Gerätename.
+  - **Ink, Diff/Merge & Verweise:** Append- und Zeilen-Schnellpfad für `.ink`-Dateien, zeilenbasiertes `smartDiff()` + lineares `rebaseEdits()`/`applyEdits()`, parallele Verweisprüfung mit Regex-Vorfilter.
+- **Server:** Verwaiste Räume (Update ohne Abo) werden nach der Nachlaufzeit entladen; Schließen bei vollem Client-Kanal geht nicht mehr verloren (`Notify`); Dependency-Updates (`yrs` 0.28.2).
+- **Plugin und Server zusammen aktualisieren:** Beide tragen die Version 0.10.2.
+
 ## 0.10.1
 
 - **Lizenz:** Tandem wird jetzt unter **AGPL-3.0-or-later** veröffentlicht; der vollständige Lizenztext steht in `LICENSE`. Keine funktionalen Änderungen gegenüber 0.10.0.

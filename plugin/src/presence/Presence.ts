@@ -22,7 +22,7 @@ export class Presence {
 	private headerEls = new Map<HTMLElement, HTMLElement>();
 	private lastTouch = 0;
 	private typingTimer: number | null = null;
-	private refreshTimer: number;
+	private expireTimer: number | null = null;
 	peers: Peer[] = [];
 
 	constructor(
@@ -34,8 +34,6 @@ export class Presence {
 		this.styleEl = document.head.createEl("style", { attr: { id: "tandem-presence-style" } });
 		awareness.on("change", this.onChange);
 		this.publish();
-		// „Tippt gerade“ läuft ohne neue Nachricht ab → regelmäßig neu bewerten.
-		this.refreshTimer = window.setInterval(() => this.onChange(), 1500);
 	}
 
 	/** Lokale Eingabe im Editor: höchstens alle 1,5 s eine Awareness-Nachricht. */
@@ -73,10 +71,16 @@ export class Presence {
 	}
 
 	private onChange = () => {
+		if (this.expireTimer !== null) {
+			window.clearTimeout(this.expireTimer);
+			this.expireTimer = null;
+		}
 		const own = this.awareness.clientID;
 		const peers: Peer[] = [];
 		const meta = this.awareness.meta;
 		const states = this.awareness.getStates();
+		const now = Date.now();
+		let nextExpire = Infinity;
 		for (const id of this.typingSeen.keys()) if (!states.has(id)) this.typingSeen.delete(id);
 		for (const [id, st] of states) {
 			if (id === own || !st?.user) continue;
@@ -84,13 +88,22 @@ export class Presence {
 			// wann sich typingAt zuletzt geändert hat – nicht das letzte Awareness-Update überhaupt: Zeiger und
 			// Live-Striche (InkBridge, bis 20/s) würden „tippt gerade“ sonst endlos verlängern.
 			const prev = this.typingSeen.get(id);
-			if (!prev || prev.at !== st.typingAt) this.typingSeen.set(id, { at: st.typingAt, seen: meta.get(id)?.lastUpdated ?? Date.now() });
+			if (!prev || prev.at !== st.typingAt) this.typingSeen.set(id, { at: st.typingAt, seen: meta.get(id)?.lastUpdated ?? now });
 			const seen = this.typingSeen.get(id)!.seen;
-			const typing = !!st.typingAt && Date.now() - seen < TYPING_MS;
+			const left = st.typingAt ? TYPING_MS - (now - seen) : 0;
+			const typing = left > 0;
+			if (typing && left < nextExpire) nextExpire = left;
 			peers.push({ clientId: id, user: st.user, path: st.view?.path ?? undefined, device: st.device, typing });
 		}
-		peers.sort((a, b) => a.user.name.localeCompare(b.user.name));
-		const key = JSON.stringify(peers);
+		if (nextExpire < Infinity) {
+			this.expireTimer = window.setTimeout(() => {
+				this.expireTimer = null;
+				this.onChange();
+			}, Math.max(50, nextExpire + 20));
+		}
+		if (peers.length > 1) peers.sort((a, b) => a.user.name.localeCompare(b.user.name));
+		let key = "";
+		for (const p of peers) key += `${p.clientId}\0${p.user.id}\0${p.user.name}\0${p.user.color}\0${p.path ?? ""}\0${p.device ?? ""}\0${p.typing ? 1 : 0}\n`;
 		if (key === this.lastKey) return;
 		this.lastKey = key;
 		this.peers = peers;
@@ -157,7 +170,7 @@ export class Presence {
 	}
 
 	destroy() {
-		window.clearInterval(this.refreshTimer);
+		if (this.expireTimer !== null) window.clearTimeout(this.expireTimer);
 		if (this.typingTimer !== null) window.clearTimeout(this.typingTimer);
 		this.awareness.off("change", this.onChange);
 		this.styleEl.remove();

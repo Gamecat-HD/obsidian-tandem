@@ -142,4 +142,44 @@ describe("DocManager", () => {
 		expect(seen).toEqual(["x"]);
 		await dm.destroy();
 	});
+
+	it("speichert unverändertes Doc beim Entladen nicht doppelt und ignoriert identisches setBase", async () => {
+		vi.useFakeTimers();
+		const store = memStore({ "s/x": stored("Hallo") });
+		const dm = new DocManager(fakeConn("offline") as never, store as never, "s");
+		await dm.withDoc("x", (_s, l) => {
+			l.setBase("Hallo"); // identisch → kein Speichern
+		});
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(store.puts).toEqual([]);
+
+		await dm.withDoc("x", (s, l) => {
+			s.doc.getText("content").insert(5, "!");
+			l.setBase("Hallo!");
+		});
+		await vi.advanceTimersByTimeAsync(400);
+		expect(store.puts).toEqual(["s/x"]);
+		// Nach RELEASE_DELAY (3 s) darf kein zweites Speichern passieren.
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(store.puts).toEqual(["s/x"]);
+		await dm.destroy();
+		vi.useRealTimers();
+	});
+
+	it("skipSync wartet nicht auf Step2 und sendet Updates sofort", async () => {
+		const store = memStore();
+		const conn = fakeConn("online");
+		const dm = new DocManager(conn as never, store as never, "s");
+		await dm.withDoc(
+			"neu",
+			(s, l) => {
+				s.doc.getText("content").insert(0, "Sofort");
+				l.setBase("Sofort");
+			},
+			5000,
+			{ reconciles: true, skipSync: true },
+		);
+		expect(conn.sent.some((m) => m.doc === "s/neu" && m.sub === 2)).toBe(true);
+		await dm.destroy();
+	});
 });

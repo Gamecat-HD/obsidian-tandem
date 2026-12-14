@@ -24,12 +24,19 @@ export interface BlameContext {
 }
 
 class LineInfo extends RangeValue {
+	private cachedTip: { you: string | undefined; text: string } | null = null;
 	constructor(
 		readonly b: LineBlame,
 		/** Kennung des Blocks (gleiche Person + gleiche Änderung) */
 		readonly group: string,
 	) {
 		super();
+	}
+	tip(you: string | undefined) {
+		if (!this.cachedTip || this.cachedTip.you !== you) {
+			this.cachedTip = { you, text: describe(this.b.who, this.b.others, this.b.unknown, you) };
+		}
+		return this.cachedTip.text;
 	}
 	eq(o: LineInfo) {
 		return o.b === this.b;
@@ -85,13 +92,17 @@ function controller(ctx: BlameContext) {
 					this.lookup = null;
 					this.schedule();
 				};
+				// Cursor-Bewegungen anderer ändern keine Personendaten – nur bei neuem/gegangenem Peer neu auflösen.
+				const onAwareness = ({ added, removed }: { added: number[]; removed: number[] }) => {
+					if (added.length || removed.length) onMeta();
+				};
 				conf.ytext.observe(onText);
 				const offMeta = AuthorLookup.watch(doc, onMeta);
-				conf.awareness?.on("change", onMeta);
+				conf.awareness?.on("change", onAwareness);
 				this.unhook = () => {
 					conf.ytext.unobserve(onText);
 					offMeta();
-					conf.awareness?.off("change", onMeta);
+					conf.awareness?.off("change", onAwareness);
 				};
 				this.schedule(0);
 			}
@@ -271,7 +282,7 @@ function blameLayer(ctx: BlameContext) {
 						Math.max(4, bottom.bottom - top.top),
 						b.who.author?.color ?? null,
 						labelFor(b, mode, you, now),
-						describe(b.who, b.others, b.unknown, you),
+						cur.info.tip(you),
 						Math.max(0, Math.min(180, margin - 24)),
 						Math.round(labelTop),
 					),

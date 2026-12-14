@@ -338,6 +338,10 @@ function newer(a: Who, aLen: number, b: Who, bLen: number) {
 	return aLen > bLen;
 }
 
+const fmtDateShort = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit" });
+const fmtDateYear = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "2-digit" });
+const fmtDateTime = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+
 /** „jetzt“, „vor 5 Min.“, „vor 3 Std.“, „gestern“, „vor 4 Tagen“, sonst Datum. */
 export function relativeTime(ts: number, now = Date.now()): string {
 	const s = Math.max(0, (now - ts) / 1000);
@@ -349,11 +353,11 @@ export function relativeTime(ts: number, now = Date.now()): string {
 	if (days < 7) return `vor ${days} Tagen`;
 	const d = new Date(ts);
 	const sameYear = d.getFullYear() === new Date(now).getFullYear();
-	return d.toLocaleDateString("de-DE", sameYear ? { day: "2-digit", month: "2-digit" } : { day: "2-digit", month: "2-digit", year: "2-digit" });
+	return (sameYear ? fmtDateShort : fmtDateYear).format(d);
 }
 
 export function formatTime(ts: number): string {
-	return new Date(ts).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+	return fmtDateTime.format(ts);
 }
 
 /** Mehrzeiliger Hinweistext zu einer Herkunft (Tooltip). `you` = eigene Personen-ID. */

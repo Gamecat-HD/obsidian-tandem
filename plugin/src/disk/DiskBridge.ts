@@ -12,7 +12,7 @@ import type { DocManager } from "../docs/DocManager";
 import type { IndexEntry, VaultIndex } from "../docs/VaultIndex";
 import { kindForPath } from "../docs/VaultIndex";
 import { applyInkFile, encodeInkDoc } from "../ink/inkDoc";
-import { applyEdits, rebaseEdits } from "./rebase";
+import { rebaseEdits } from "./rebase";
 import { applyTextDiff, sha256Hex } from "./diff";
 
 export interface BridgeHooks {
@@ -106,6 +106,30 @@ export class DiskBridge {
 		}
 	}
 
+	/** Brandneues lokales Doc direkt befüllen und senden (ohne leeres Step1/Step2 abzuwarten oder erneut zu lesen). */
+	seedNew(docId: string, kind: "md" | "ink", content: string): Promise<void> {
+		return this.run(docId, async () => {
+			await this.docs.withDoc(
+				docId,
+				(s, l) => {
+					if (kind === "ink") {
+						try {
+							applyInkFile(s.doc, content, undefined, LOCAL);
+						} catch (e) {
+							console.warn("[tandem] .ink nicht lesbar, wird nicht übernommen", e);
+							return;
+						}
+					} else if (content !== "") {
+						s.doc.transact(() => s.doc.getText("content").insert(0, content), LOCAL);
+					}
+					l.setBase(content);
+				},
+				undefined,
+				{ reconciles: true, skipSync: true },
+			);
+		});
+	}
+
 	/** Datei ⇄ Doc abgleichen (md/ink). */
 	reconcile(docId: string): Promise<void> {
 		return this.run(docId, async () => {
@@ -116,20 +140,23 @@ export class DiskBridge {
 			const file = this.app.vault.getFileByPath(entry.path);
 			// Offene Notiz: der Editor synchronisiert selbst (außer die Datei fehlt – dann neu anlegen).
 			if (file && this.hooks.isBound(entry.path)) return;
-			const disk = file ? await this.app.vault.read(file) : null;
 			await this.docs.withDoc(docId, async (s, l) => {
 				if (this.hooks.readOnly()) {
 					const final = entry.kind === "ink" ? encodeInkDoc(s.doc) : s.doc.getText("content").toString();
 					if (final === null || (!s.synced && final === "")) return;
+					const curFile = this.app.vault.getFileByPath(entry.path);
+					const disk = curFile ? await this.app.vault.read(curFile) : null;
 					if (disk !== final) await this.write(entry.path, final);
 					l.setBase(final);
 					return;
 				}
 				// Startwert für den Erstimport-Vergleich; zusammengeführt wird unten auf dem aktuellen Inhalt.
 				let base = l.base;
-				if (base === undefined && disk !== null && entry.origin && entry.origin !== this.hooks.origin() && entry.hash) {
+				const f = this.app.vault.getFileByPath(entry.path);
+				if (base === undefined && f !== null && entry.origin && entry.origin !== this.hooks.origin() && entry.hash) {
 					// Erstimport von einem anderen Gerät: Ist unsere Datei genau der importierte Stand,
 					// ist sie schon „synchron“ – nicht noch einmal einfügen (sonst doppelter Inhalt).
+					const disk = await this.app.vault.read(f);
 					if ((await sha256Hex(disk)) === entry.hash) {
 						const cur = entry.kind === "ink" ? encodeInkDoc(s.doc) : s.doc.getText("content").toString();
 						if (!cur) {
@@ -140,7 +167,6 @@ export class DiskBridge {
 					}
 				}
 				const merge = (d: string | null) => (entry.kind === "ink" ? this.mergeInk(s.doc, d, base) : this.mergeText(s.doc, d, base));
-				const f = this.app.vault.getFileByPath(entry.path);
 				if (!f) {
 					const final = merge(null);
 					if (final === null) return;
@@ -189,8 +215,6 @@ export class DiskBridge {
 						if (e.insert) ytext.insert(e.from, e.insert);
 					}
 				}, LOCAL);
-				// Plausibilität (nur Entwicklung): Ergebnis muss dem reinen Text-Merge entsprechen.
-				if (ytext.toString() !== applyEdits(cur, edits)) console.warn("[tandem] rebase weicht ab");
 			}
 		}
 		return ytext.toString();

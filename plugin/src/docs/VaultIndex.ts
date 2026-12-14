@@ -52,6 +52,8 @@ export class VaultIndex {
 	private contestedPaths = new Set<string>();
 	/** docId → (Pfad, gelöscht), wie zuletzt eingetragen – zum Austragen bei Änderungen. */
 	private seen = new Map<string, { path: string; del: boolean }>();
+	/** Ordnerpfad → Zahl lebender Einträge darunter (spart linearen Scan bei Einzeldatei-Rename/-Delete). */
+	private dirCount = new Map<string, number>();
 
 	constructor(
 		readonly doc: Y.Doc,
@@ -68,6 +70,17 @@ export class VaultIndex {
 		});
 	}
 
+	private bumpDirs(path: string, delta: 1 | -1) {
+		let i = path.indexOf("/");
+		while (i !== -1) {
+			const dir = path.slice(0, i);
+			const n = (this.dirCount.get(dir) ?? 0) + delta;
+			if (n <= 0) this.dirCount.delete(dir);
+			else this.dirCount.set(dir, n);
+			i = path.indexOf("/", i + 1);
+		}
+	}
+
 	private enter(id: string, e: IndexEntry) {
 		const del = !!e.del;
 		this.seen.set(id, { path: e.path, del });
@@ -76,6 +89,7 @@ export class VaultIndex {
 		if (!set) table.set(e.path, (set = new Set()));
 		set.add(id);
 		if (del) return;
+		this.bumpDirs(e.path, 1);
 		// Bei doppelten Pfaden (gleichzeitig offline angelegt) gewinnt die kleinere docId.
 		const cur = this.byPath.get(e.path);
 		if (cur === undefined || id < cur) this.byPath.set(e.path, id);
@@ -91,6 +105,7 @@ export class VaultIndex {
 		set?.delete(id);
 		if (set && set.size === 0) table.delete(s.path);
 		if (s.del) return;
+		this.bumpDirs(s.path, -1);
 		if (!set || set.size <= 1) this.contestedPaths.delete(s.path);
 		if (this.byPath.get(s.path) !== id) return;
 		let min: string | undefined;
@@ -137,13 +152,20 @@ export class VaultIndex {
 	}
 
 	live(): [string, IndexEntry][] {
-		return [...this.files].filter(([, e]) => !e.del);
+		const out: [string, IndexEntry][] = [];
+		for (const ids of this.claims.values()) {
+			for (const id of ids) {
+				const e = this.files.get(id);
+				if (e && !e.del) out.push([id, e]);
+			}
+		}
+		return out;
 	}
 
-	add(path: string, kind: Kind, extra: Partial<IndexEntry> = {}): string {
+	add(path: string, kind: Kind, extra: Partial<IndexEntry> = {}, docId?: string): string {
 		const existing = this.byPath.get(path);
 		if (existing) return existing;
-		const id = newDocId();
+		const id = docId ?? newDocId();
 		this.files.set(id, { path, kind, ts: Date.now(), by: this.userId(), ...extra });
 		return id;
 	}
@@ -151,20 +173,30 @@ export class VaultIndex {
 	update(id: string, patch: Partial<IndexEntry>) {
 		const e = this.files.get(id);
 		if (!e) return;
-		const next = { ...e, ...patch, ts: Date.now(), by: this.userId() };
-		if (JSON.stringify(next) === JSON.stringify({ ...e, ts: next.ts, by: next.by })) return;
-		this.files.set(id, next);
+		let changed = false;
+		for (const k in patch) {
+			if (k === "ts" || k === "by") continue;
+			if (e[k as keyof IndexEntry] !== patch[k as keyof IndexEntry]) {
+				changed = true;
+				break;
+			}
+		}
+		if (!changed) return;
+		this.files.set(id, { ...e, ...patch, ts: Date.now(), by: this.userId() });
 	}
 
 	rename(oldPath: string, newPath: string) {
 		this.doc.transact(() => {
 			const id = this.byPath.get(oldPath);
 			if (id) this.update(id, { path: newPath });
-			// Ordner: alle Einträge darunter mitziehen.
+			if (!this.dirCount.has(oldPath)) return;
+			// Ordner: alle lebenden Einträge darunter mitziehen.
 			const prefix = oldPath + "/";
-			for (const [cid, e] of this.files) {
-				if (!e.del && e.path.startsWith(prefix)) this.update(cid, { path: newPath + "/" + e.path.slice(prefix.length) });
+			const children: [string, string][] = [];
+			for (const [p, ids] of this.claims) {
+				if (p.startsWith(prefix)) for (const cid of ids) children.push([cid, p]);
 			}
+			for (const [cid, p] of children) this.update(cid, { path: newPath + "/" + p.slice(prefix.length) });
 		});
 	}
 
@@ -172,8 +204,13 @@ export class VaultIndex {
 		this.doc.transact(() => {
 			const id = this.byPath.get(path);
 			if (id) this.update(id, { del: true });
+			if (!this.dirCount.has(path)) return;
 			const prefix = path + "/";
-			for (const [cid, e] of this.files) if (!e.del && e.path.startsWith(prefix)) this.update(cid, { del: true });
+			const children: string[] = [];
+			for (const [p, ids] of this.claims) {
+				if (p.startsWith(prefix)) for (const cid of ids) children.push(cid);
+			}
+			for (const cid of children) this.update(cid, { del: true });
 		});
 	}
 }

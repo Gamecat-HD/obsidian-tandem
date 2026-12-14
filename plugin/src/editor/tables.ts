@@ -63,7 +63,7 @@ export function forObsidianTables(view: EditorView, changes: { from: number; to:
 	const lines = new Map<number, { from: number; to: number }>();
 	for (const c of changes) {
 		const line = doc.lineAt(c.from);
-		if (c.to <= line.to && !lines.has(line.number) && DELIMITER.test(line.text) && line.text.includes("|")) lines.set(line.number, line);
+		if (c.to <= line.to && !lines.has(line.number) && line.text.includes("|") && DELIMITER.test(line.text)) lines.set(line.number, line);
 	}
 	const focused = focusInNested(view);
 	if (!lines.size && !focused) return { changes };
@@ -313,15 +313,25 @@ export const hiddenCarets = layer({
 	markers(view) {
 		const conf = view.state.facet(ySyncFacet);
 		if (!conf) return [];
-		const ytext = conf.ytext;
 		const awareness = conf.awareness as Awareness;
+		const states = awareness.getStates();
+		if (states.size <= 1) return [];
+		const ytext = conf.ytext;
 		const ydoc = ytext.doc!;
 		const out: LayerMarker[] = [];
 		const boxes = new Map<HTMLElement, Who[]>();
-		const rect = view.scrollDOM.getBoundingClientRect();
-		const baseLeft = rect.left - view.scrollDOM.scrollLeft * view.scaleX;
-		const baseTop = rect.top - view.scrollDOM.scrollTop * view.scaleY;
-		awareness.getStates().forEach((st: Record<string, any>, id: number) => {
+		// Layout erst messen, wenn tatsächlich ein fremder Cursor in einem verdeckten Widget steht (sonst Reflow je Taste).
+		let baseLeft = 0;
+		let baseTop = 0;
+		let measured = false;
+		const measure = () => {
+			if (measured) return;
+			measured = true;
+			const rect = view.scrollDOM.getBoundingClientRect();
+			baseLeft = rect.left - view.scrollDOM.scrollLeft * view.scaleX;
+			baseTop = rect.top - view.scrollDOM.scrollTop * view.scaleY;
+		};
+		states.forEach((st: Record<string, any>, id: number) => {
 			if (id === awareness.clientID || !st?.cursor?.head) return;
 			const head = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(st.cursor.head), ydoc);
 			if (!head || head.type !== ytext || head.index > view.state.doc.length) return;
@@ -330,7 +340,10 @@ export const hiddenCarets = layer({
 			const { color = "#30bced", name = "Anonymous" } = st.user ?? {};
 			if (isTable(cover.widget)) {
 				const c = caretCoords(view, cover.widget, head.index);
-				if (c) out.push(new TableCaret(color, name, (c.left - baseLeft) / view.scaleX, (c.top - baseTop) / view.scaleY, c.height / view.scaleY));
+				if (c) {
+					measure();
+					out.push(new TableCaret(color, name, (c.left - baseLeft) / view.scaleX, (c.top - baseTop) / view.scaleY, c.height / view.scaleY));
+				}
 				return;
 			}
 			const el = widgetDom(view, cover);
@@ -339,11 +352,14 @@ export const hiddenCarets = layer({
 			list.push({ color, name });
 			boxes.set(el, list);
 		});
-		for (const [el, who] of boxes) {
-			const r = el.getBoundingClientRect();
-			if (!r.width && !r.height) continue;
-			who.sort((x, y) => x.name.localeCompare(y.name));
-			out.push(new WidgetBox(who, (r.left - baseLeft) / view.scaleX, (r.top - baseTop) / view.scaleY, r.width / view.scaleX, r.height / view.scaleY));
+		if (boxes.size) {
+			measure();
+			for (const [el, who] of boxes) {
+				const r = el.getBoundingClientRect();
+				if (!r.width && !r.height) continue;
+				who.sort((x, y) => x.name.localeCompare(y.name));
+				out.push(new WidgetBox(who, (r.left - baseLeft) / view.scaleX, (r.top - baseTop) / view.scaleY, r.width / view.scaleX, r.height / view.scaleY));
+			}
 		}
 		return out;
 	},

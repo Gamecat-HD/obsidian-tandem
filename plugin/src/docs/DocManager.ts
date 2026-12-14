@@ -24,6 +24,8 @@ interface Live {
 	quiet: number;
 	/** Dauer des letzten Kodierens beim Speichern (ms) – große Docs seltener speichern. */
 	encodeMs: number;
+	/** Noch ungesicherte Änderungen seit dem letzten Speichern (vermeidet doppeltes Kodieren beim Entladen). */
+	needsPersist: boolean;
 }
 
 const PERSIST_DELAY = 400;
@@ -45,6 +47,8 @@ export class DocManager {
 
 	/** Entschlüsseln schlug fehl (einmal pro Ursache melden). */
 	onDecryptError: ((docId: string, e: Error) => void) | null = null;
+	/** Doc wurde mit gespeicherter Grundlage (`base`) in IndexedDB gesichert. */
+	onBased: ((docId: string) => void) | null = null;
 
 	constructor(
 		readonly conn: Connection,
@@ -72,12 +76,11 @@ export class DocManager {
 			l.session.adopt(old);
 			// Noch nicht gestartet (lokaler Stand lädt noch)? Dann startet sie der Lade-Abschluss.
 			if (old.isStarted) l.session.start();
-			this.hookDirty(docId, l.session);
 		}
 		if (!l) {
 			const doc = new Y.Doc();
 			const session = this.newSession(docId, doc, opts);
-			const entry: Live = { session, refs: 0, persistTimer: null, releaseTimer: null, loaded: Promise.resolve(), loading: false, quiet: 0, encodeMs: 0 };
+			const entry: Live = { session, refs: 0, persistTimer: null, releaseTimer: null, loaded: Promise.resolve(), loading: false, quiet: 0, encodeMs: 0, needsPersist: false };
 			entry.loaded = this.store.get(docName(this.space, docId)).then((rec) => {
 				if (rec?.state?.length) {
 					entry.loading = true;
@@ -159,7 +162,7 @@ export class DocManager {
 		docId: string,
 		fn: (s: DocSession, l: { base?: string; setBase(b: string): void }) => T | Promise<T>,
 		syncTimeout = 4000,
-		opts: { reconciles?: boolean } = {},
+		opts: { reconciles?: boolean; skipSync?: boolean } = {},
 	): Promise<T> {
 		const quiet = !!opts.reconciles;
 		let s: DocSession;
@@ -173,13 +176,14 @@ export class DocManager {
 		const l = this.live.get(docId)!;
 		try {
 			try {
-				if (this.conn.status === "online") await s.whenSynced(syncTimeout);
+				if (!opts.skipSync && this.conn.status === "online") await s.whenSynced(syncTimeout);
 			} finally {
 				if (quiet) l.quiet--;
 			}
 			return await fn(s, {
 				base: l.base,
 				setBase: (b) => {
+					if (l.base === b) return;
 					l.base = b;
 					this.schedulePersist(docId);
 				},
@@ -194,7 +198,7 @@ export class DocManager {
 	}
 	setBase(docId: string, base: string) {
 		const l = this.live.get(docId);
-		if (!l) return;
+		if (!l || l.base === base) return;
 		l.base = base;
 		this.schedulePersist(docId);
 	}
@@ -229,7 +233,9 @@ export class DocManager {
 	private schedulePersist(docId: string) {
 		if (this.destroyed) return;
 		const l = this.live.get(docId);
-		if (!l || l.persistTimer !== null) return;
+		if (!l) return;
+		l.needsPersist = true;
+		if (l.persistTimer !== null) return;
 		// Der Index bleibt immer geladen und wird nur per Zeitgeber gesichert: kurz halten, sonst kann ein
 		// Absturz offline gelöschte/umbenannte Dateien zurückbringen bzw. doppeln.
 		const delay =
@@ -241,22 +247,25 @@ export class DocManager {
 		if (l.persistTimer !== null) window.clearTimeout(l.persistTimer);
 		l.persistTimer = null;
 		await l.loaded;
-		if (this.destroyed) return;
+		if (this.destroyed || !l.needsPersist) return;
+		l.needsPersist = false;
 		const t0 = performance.now();
 		const state = Y.encodeStateAsUpdate(l.session.doc);
 		l.encodeMs = performance.now() - t0;
+		const base = l.base;
 		await this.store.put({
 			name: docName(this.space, docId),
 			state,
-			base: l.base,
+			base,
 			edited: l.edited,
 			e2ee: l.session.e2eeState(),
 		});
+		if (base !== undefined) this.onBased?.(docId);
 	}
 
 	/** Alles, was auf das Speichern wartet, sofort speichern (App geht in den Hintergrund). */
 	async flushAllPersists() {
-		await Promise.all([...this.live].filter(([, l]) => l.persistTimer !== null).map(([id, l]) => this.persistNow(id, l).catch(() => {})));
+		await Promise.all([...this.live].filter(([, l]) => l.persistTimer !== null || l.needsPersist).map(([id, l]) => this.persistNow(id, l).catch(() => {})));
 	}
 
 	/** Ausstehendes Speichern sofort erledigen (falls das Doc gerade geladen ist). */

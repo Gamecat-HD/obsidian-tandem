@@ -59,6 +59,7 @@ export default class TandemPlugin extends Plugin {
 	update: Release | null = null;
 	/** Server-Version, wenn der Server diese Plugin-Version abgelehnt hat. */
 	serverVersion: string | null = null;
+	private _device: string | null = null;
 
 	get token(): string {
 		return (this.app.loadLocalStorage(LS_TOKEN) as string | null) ?? "";
@@ -67,14 +68,16 @@ export default class TandemPlugin extends Plugin {
 		this.app.saveLocalStorage(LS_TOKEN, t || null);
 	}
 	get device(): string {
+		if (this._device !== null) return this._device;
 		let d = this.app.loadLocalStorage(LS_DEVICE) as string | null;
 		if (!d) {
 			d = Platform.isMobile ? (Platform.isIosApp ? "iPad/iPhone" : "Android") : "Desktop";
 			this.app.saveLocalStorage(LS_DEVICE, d);
 		}
-		return d;
+		return (this._device = d);
 	}
 	set device(d: string) {
+		this._device = d;
 		this.app.saveLocalStorage(LS_DEVICE, d);
 	}
 
@@ -203,6 +206,7 @@ export default class TandemPlugin extends Plugin {
 	}
 
 	private async startup() {
+		this._device = null;
 		if (!this.settings.enabled || !this.settings.serverUrl || !this.token || !this.settings.space) return;
 		if (this.livesyncActive()) {
 			new Notice("Tandem: Self-hosted LiveSync ist aktiv. Bitte erst LiveSync deaktivieren – beide gleichzeitig würden sich gegenseitig stören.", 15000);

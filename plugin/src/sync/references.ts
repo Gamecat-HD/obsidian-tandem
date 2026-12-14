@@ -30,21 +30,47 @@ export async function referencingNotes(
 	return (await referencingNotesMany([path], notes, stillResolves)).get(path) ?? [];
 }
 
-/** Wie `referencingNotes` für mehrere gelöschte Dateien – jede Notiz wird dabei nur einmal gelesen. */
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function needlesFor(path: string): { name: string; needles: string[] } {
+	const name = path.split("/").pop() ?? path;
+	if (!name) return { name: "", needles: [] };
+	const set = new Set<string>([name, encodeURI(name), name.replace(/ /g, "%20")]);
+	return { name, needles: [...set] };
+}
+
+/** Wie `referencingNotes` für mehrere gelöschte Dateien – jede Notiz wird dabei nur einmal (und parallel) gelesen. */
 export async function referencingNotesMany(
 	paths: string[],
 	notes: NoteSource[],
 	stillResolves: (name: string, notePath: string) => boolean,
 ): Promise<Map<string, string[]>> {
 	const out = new Map<string, string[]>(paths.map((p) => [p, []]));
-	if (!paths.length) return out;
-	for (const n of notes) {
-		const text = await n.read();
-		for (const path of paths) {
-			if (n.path === path || !mentions(text, path)) continue;
-			if (stillResolves(path.split("/").pop() ?? path, n.path)) continue;
-			out.get(path)!.push(n.path);
+	if (!paths.length || !notes.length) return out;
+	const targets = paths.map((path) => ({ path, ...needlesFor(path) })).filter((t) => t.needles.length > 0);
+	if (!targets.length) return out;
+	// Ein gemeinsamer Vorfilter je Notiz überspringt >99 % der Notizen in einem einzelnen Durchlauf.
+	const allNeedles = [...new Set(targets.flatMap((t) => t.needles))];
+	const prefilter = new RegExp(allNeedles.map(escapeRe).join("|"));
+	const hits: string[][] = Array.from({ length: notes.length }, () => []);
+	let next = 0;
+	const worker = async () => {
+		while (next < notes.length) {
+			const idx = next++;
+			const n = notes[idx];
+			const text = await n.read();
+			if (!prefilter.test(text)) continue;
+			for (const t of targets) {
+				if (n.path === t.path) continue;
+				if (!t.needles.some((needle) => text.includes(needle))) continue;
+				if (stillResolves(t.name, n.path)) continue;
+				hits[idx].push(t.path);
+			}
 		}
+	};
+	await Promise.all(Array.from({ length: Math.min(32, notes.length) }, worker));
+	for (let i = 0; i < notes.length; i++) {
+		for (const p of hits[i]) out.get(p)!.push(notes[i].path);
 	}
 	return out;
 }

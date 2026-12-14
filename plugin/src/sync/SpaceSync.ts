@@ -65,9 +65,9 @@ export const DEFAULT_IGNORE = [
  * Gleichzeitige Hintergrund-Abgleiche. Notizen warten fast nur auf das Netz (Abo → Step2, eine Rundlaufzeit), daher
  * viele parallel; Anhänge liegen beim Übertragen ganz im Speicher (siehe TransferGuard), daher wenige.
  */
-const DOC_PARALLEL = 16;
+const DOC_PARALLEL = 64;
 const BLOB_PARALLEL = 4;
-/** So viele IndexedDB-Lesezugriffe bzw. Datei-Hashes beim Scan gleichzeitig. */
+/** So viele Datei-Hashes beim Scan gleichzeitig. */
 const SCAN_PARALLEL = 32;
 
 /** `fn` für alle Elemente, höchstens `n` gleichzeitig. */
@@ -111,6 +111,8 @@ export class SpaceSync {
 	private queuedReconciles = new Set<string>();
 	/** docIds, deren lokaler Stand eine Grundlage (`base`) hat – einmal gesehen, bleibt das so. */
 	private based = new Set<string>();
+	private basedTimer: number | null = null;
+	private refreshScheduled = false;
 	private seq = 0;
 	private remoteTimers = new Map<string, number>();
 	/** Von der InkBridge gesetzt, wenn Ink Blocks `api.exclusive` anbietet. */
@@ -162,6 +164,13 @@ export class SpaceSync {
 			readOnly: () => this.role() === "read",
 		});
 		this.seq = (await this.o.store.getMeta<number>(`seq:${this.o.space}`)) ?? 0;
+		const savedBased = (await this.o.store.getMeta<string[]>(`based:${this.o.space}`)) ?? [];
+		for (const id of savedBased) if (this.o.store.has(`${this.o.space}/${id}`)) this.based.add(id);
+		this.docs.onBased = (docId) => {
+			if (docId === INDEX_DOC || this.based.has(docId)) return;
+			this.based.add(docId);
+			this.scheduleSaveBased();
+		};
 		// Remote-Änderung an einem geladenen, aber nicht im Editor offenen Doc → Datei nachziehen.
 		this.docs.onRemoteUpdate = (docId) => {
 			if (docId === INDEX_DOC) return;
@@ -190,7 +199,7 @@ export class SpaceSync {
 				this.track(() => this.applyRemoteEntry(id, entry, prev), entry.kind === "blob" ? "blob" : "doc");
 			}
 			if (contested.size) this.track(() => this.resolveConflicts());
-			this.binder.refresh();
+			this.scheduleRefresh();
 		});
 
 		this.offs.push(
@@ -352,7 +361,7 @@ export class SpaceSync {
 		await this.resolveConflicts();
 		const all = app.vault.getFiles().filter((f) => this.syncable(f.path));
 		// Unveränderte Notizen ohne gespeicherte Grundlage (z. B. Abgleich vor dem Beenden nicht fertig) brauchen einen
-		// Abgleich. Nachsehen parallel statt einzeln nacheinander, und nur einmal pro Doc (bei jedem Wiederverbinden).
+		// Abgleich. Fehlende IDs in einer einzigen IDB-Transaktion nachsehen und dauerhaft merken.
 		const check: string[] = [];
 		for (const f of all) {
 			const old = stats[f.path];
@@ -360,9 +369,14 @@ export class SpaceSync {
 			const id = this.index.idForPath(f.path);
 			if (id && !this.based.has(id) && this.index.get(id)?.kind !== "blob") check.push(id);
 		}
-		await eachLimited(check, SCAN_PARALLEL, async (id) => {
-			if (await this.hasBase(id)) this.based.add(id);
-		});
+		if (check.length) {
+			const prefix = `${space}/`;
+			const found = await store.hasBaseMany(check.map((id) => prefix + id));
+			if (found.length) {
+				for (const name of found) this.based.add(name.slice(prefix.length));
+				this.scheduleSaveBased();
+			}
+		}
 		for (const f of all) {
 			next[f.path] = [f.stat.mtime, f.stat.size];
 			const old = stats[f.path];
@@ -393,9 +407,21 @@ export class SpaceSync {
 		await store.setMeta(`stats:${space}`, next);
 	}
 
-	private async hasBase(id: string) {
-		const rec = await this.o.store.get(`${this.o.space}/${id}`);
-		return rec?.base !== undefined;
+	private scheduleRefresh() {
+		if (this.refreshScheduled) return;
+		this.refreshScheduled = true;
+		queueMicrotask(() => {
+			this.refreshScheduled = false;
+			if (this.started) this.binder.refresh();
+		});
+	}
+
+	private scheduleSaveBased() {
+		if (this.basedTimer !== null) return;
+		this.basedTimer = window.setTimeout(() => {
+			this.basedTimer = null;
+			if (this.started) void this.o.store.setMeta(`based:${this.o.space}`, [...this.based]);
+		}, 1000);
 	}
 
 	/**
@@ -477,8 +503,19 @@ export class SpaceSync {
 		const kind = kindForPath(f.path);
 		if (kind === "blob") return this.track(() => this.blobs.upload(f), "blob");
 		this.track(async () => {
-			const hash = await sha256Hex(await this.o.app.vault.read(f));
-			const id = this.index.add(f.path, kind, { hash, origin: this.origin });
+			const content = await this.o.app.vault.read(f);
+			const hash = await sha256Hex(content);
+			const existing = this.index.idForPath(f.path);
+			if (!existing && !this.docs.key) {
+				// Brandneue Doc-ID: Inhalt sofort hochladen (0 RTT Wartezeit, 1x statt 3x von Platte lesen),
+				// danach erst in den Index eintragen, damit andere Geräte beim Abo sofort den vollen Inhalt bekommen.
+				const id = newDocId();
+				await this.bridge.seedNew(id, kind, content);
+				const added = this.index.add(f.path, kind, { hash, origin: this.origin }, id);
+				if (added !== id) await this.bridge.reconcile(added);
+				return;
+			}
+			const id = existing ?? this.index.add(f.path, kind, { hash, origin: this.origin });
 			await this.bridge.reconcile(id);
 		});
 	}
@@ -592,6 +629,11 @@ export class SpaceSync {
 
 	async stop() {
 		this.started = false;
+		if (this.basedTimer !== null) {
+			window.clearTimeout(this.basedTimer);
+			this.basedTimer = null;
+			await this.o.store.setMeta(`based:${this.o.space}`, [...this.based]).catch(() => {});
+		}
 		if (this.deletedTimer !== null) window.clearTimeout(this.deletedTimer);
 		this.deletedTimer = null;
 		this.deleted.clear();

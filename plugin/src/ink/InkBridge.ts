@@ -338,7 +338,9 @@ export class InkBridge {
 			}
 			const from = w.from ?? 0;
 			if (from > a.points.length) continue; // Lücke
-			a.points = a.points.slice(0, from).concat(w.pts ?? []);
+			if (from < a.points.length) a.points.length = from;
+			const pts = w.pts;
+			if (pts) for (let i = 0; i < pts.length; i++) a.points.push(pts[i]);
 			api.setRemoteStroke(
 				w.file,
 				key,
