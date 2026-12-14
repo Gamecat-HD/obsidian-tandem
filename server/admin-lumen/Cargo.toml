@@ -1,0 +1,47 @@
+[package]
+name = "tandem-admin-lumen"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Tandem Admin-Oberfläche mit Lumen (Rust/WASM), Port von server/admin-ui/app.js"
+
+# Eigenständig: nicht Teil des Server-Builds (gebaut über build.sh).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "gen-css"
+path = "tools/gen_css.rs"
+
+[dependencies]
+lumen = { path = "../../../lumen/crates/lumen" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "AbortController", "AbortSignal", "AddEventListenerOptions", "Blob", "BlobPropertyBag",
+    "Clipboard", "CredentialsContainer", "CssStyleDeclaration", "DataTransfer", "Document",
+    "DocumentFragment", "DomRect", "DomTokenList", "DragEvent", "Element", "Event", "EventTarget",
+    "File", "FileList", "FocusEvent", "FocusOptions", "FormData", "Headers", "History",
+    "HtmlAnchorElement", "HtmlButtonElement", "HtmlCollection", "HtmlDialogElement", "HtmlElement",
+    "HtmlImageElement", "HtmlInputElement", "HtmlOptionElement", "HtmlSelectElement",
+    "HtmlTextAreaElement", "KeyboardEvent", "Location", "MediaQueryList", "MouseEvent", "Navigator",
+    "Node", "NodeList", "Performance", "PointerEvent", "ProgressEvent", "PublicKeyCredential",
+    "Request", "RequestCredentials", "RequestInit", "Response", "ScrollBehavior",
+    "ScrollIntoViewOptions", "ScrollLogicalPosition", "ScrollToOptions", "Storage", "SvgElement",
+    "Text", "Url", "Window", "XmlHttpRequest", "XmlHttpRequestEventTarget", "XmlHttpRequestUpload",
+    "CredentialRequestOptions", "CredentialCreationOptions", "AuthenticatorResponse",
+    "AuthenticatorAssertionResponse", "AuthenticatorAttestationResponse", "ClipboardEvent",
+    "InputEvent", "Selection", "Range",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
