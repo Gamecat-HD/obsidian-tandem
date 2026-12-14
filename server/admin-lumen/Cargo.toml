@@ -18,6 +18,7 @@ path = "tools/gen_css.rs"
 
 [dependencies]
 lumen = { path = "../../../lumen/crates/lumen" }
+lumen-core = { path = "../../../lumen/crates/lumen-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wasm-bindgen = "=0.2.130"

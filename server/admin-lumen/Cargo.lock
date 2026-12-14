@@ -214,6 +214,7 @@ version = "0.1.0"
 dependencies = [
  "js-sys",
  "lumen",
+ "lumen-core",
  "serde",
  "serde_json",
  "wasm-bindgen",
