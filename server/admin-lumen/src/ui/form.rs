@@ -5,7 +5,7 @@ use crate::core::events::{key as ev_key, target_checked, target_value, Ev, On};
 use crate::core::http::ApiError;
 use crate::core::region::{alive, on_cleanup, Alive};
 use crate::core::task::{spawn, BoxFut};
-use lumen::{el, Effect, ElementBuilder, Signal, View};
+use lumen::{el, ElementBuilder, Signal, View};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
@@ -283,7 +283,7 @@ pub fn checkbox(id: &str, label: &str, checked: Signal<bool>, on_change: impl Fn
         .build();
     // `checked`-Attribut ist nur der Startwert; die Property muss mit.
     let id_owned = id.to_string();
-    let _ = Effect::new(move || {
+    crate::core::region::effect(move || {
         let on = checked.get();
         set_checked(&id_owned, on);
     });
@@ -398,7 +398,7 @@ fn select_view(
 /// Auswahl im DOM nachziehen, wenn das Signal sich ändert.
 fn bind_select(id: &str, sig: Signal<String>) {
     let id = id.to_string();
-    let _ = Effect::new(move || {
+    crate::core::region::effect(move || {
         let v = sig.get();
         set_select_value(&id, &v);
     });
@@ -407,7 +407,7 @@ fn bind_select(id: &str, sig: Signal<String>) {
 /// `aria-invalid="true"` solange `bad`, sonst Attribut entfernt.
 fn bind_invalid(id: &str, bad: Signal<bool>) {
     let id = id.to_string();
-    let _ = Effect::new(move || {
+    crate::core::region::effect(move || {
         let on = bad.get();
         set_attr_opt(&id, "aria-invalid", if on { Some("true") } else { None });
     });
