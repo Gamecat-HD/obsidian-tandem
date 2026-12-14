@@ -50,7 +50,9 @@ pub async fn adopt_service(user: &Value) {
     {
         return;
     }
-    // NEEDS: Personen-Bereich aufräumen (`usersUi.open.delete` + Cache verwerfen) — siehe Bericht.
+    // `usersUi.open.delete(u.id)`
+    crate::pages::users::ctx::set_open(&id, false);
+    // NEEDS: `state.users = null` — `state::invalidate_users()` in `src/state.rs` ergänzen und hier davor aufrufen.
     toast(
         &format!("{who} ist jetzt eine Schnittstelle"),
         ToastKind::Ok,
