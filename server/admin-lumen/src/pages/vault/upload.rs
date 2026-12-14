@@ -5,7 +5,7 @@
 use crate::core::dom;
 use crate::core::events::{files as ev_files, Ev, On};
 use crate::core::fmt::{fmt_bytes, fmt_num, plural};
-use crate::core::http::{enc, upload, Method};
+use crate::core::http::{enc, upload_abortable, Method, UploadAbort};
 use crate::core::region::Region;
 use crate::core::task::{spawn, BoxFut};
 use crate::pages::vault::ctx::VaultCtx;
@@ -92,7 +92,8 @@ pub fn upload_dialog(ctx: &VaultCtx, folder: String, preset: Option<Vec<File>>) 
     let err_sig = signal(String::new());
     let drop_class = signal("dropzone".to_string());
     let go_disabled = signal(files.borrow().is_empty());
-    let cancel_disabled = signal(false);
+    // Wie JS `xhr`: Handle des gerade laufenden Uploads.
+    let abort_slot: Rc<RefCell<Option<UploadAbort>>> = Rc::new(RefCell::new(None));
     let list_region = Region::new();
     let rows: Rc<RefCell<Vec<RowSigs>>> = Rc::new(RefCell::new(Vec::new()));
 
@@ -278,15 +279,18 @@ pub fn upload_dialog(ctx: &VaultCtx, folder: String, preset: Option<Vec<File>>) 
     let cancel_click = {
         let running_c = running.clone();
         let finished_c = finished.clone();
+        let abort_c = abort_slot.clone();
         move |ctl: DialogCtl| -> BoxFut<()> {
             let running_a = running_c.clone();
             let finished_a = finished_c.clone();
+            let abort_a = abort_c.clone();
             Box::pin(async move {
-                // `core::http::upload` liefert kein XHR-Handle: ein laufender
-                // Upload lässt sich hier nicht abbrechen (NEEDS); der Knopf ist
-                // währenddessen deaktiviert.
+                // JS: `if (running && xhr) xhr.abort(); else close(finished);`
                 if running_a.get() {
-                    return;
+                    if let Some(ab) = abort_a.borrow().clone() {
+                        ab.abort();
+                        return;
+                    }
                 }
                 let v = if finished_a.get() { "true" } else { "false" };
                 ctl.close(Some(v.to_string()));
@@ -304,7 +308,7 @@ pub fn upload_dialog(ctx: &VaultCtx, folder: String, preset: Option<Vec<File>>) 
         let err_c = err_sig.clone();
         let folder_dis_c = folder_disabled.clone();
         let pick_btn_c = pick_btn.clone();
-        let cancel_dis_c = cancel_disabled.clone();
+        let abort_c = abort_slot.clone();
         move |ctl: DialogCtl| -> BoxFut<()> {
             let ctx_a = ctx_c.clone();
             let files_a = files_c.clone();
@@ -315,7 +319,7 @@ pub fn upload_dialog(ctx: &VaultCtx, folder: String, preset: Option<Vec<File>>) 
             let err_a = err_c.clone();
             let folder_dis_a = folder_dis_c.clone();
             let pick_btn_a = pick_btn_c.clone();
-            let cancel_dis_a = cancel_dis_c.clone();
+            let abort_a = abort_c.clone();
             Box::pin(async move {
                 if finished_a.get() {
                     ctl.close(Some("true".to_string()));
@@ -336,7 +340,6 @@ pub fn upload_dialog(ctx: &VaultCtx, folder: String, preset: Option<Vec<File>>) 
                 running_a.set(true);
                 folder_dis_a.set(true);
                 pick_btn_a.set_disabled(true);
-                cancel_dis_a.set(true);
 
                 let snapshot: Vec<File> = files_a.borrow().clone();
                 let rows_snap: Vec<RowSigs> = rows_a.borrow().clone();
@@ -372,14 +375,18 @@ pub fn upload_dialog(ctx: &VaultCtx, folder: String, preset: Option<Vec<File>>) 
                             }
                         }
                     };
-                    let res = upload(
+                    let abort = UploadAbort::new();
+                    *abort_a.borrow_mut() = Some(abort.clone());
+                    let res = upload_abortable(
                         &up_path,
                         Method::Post,
                         JsValue::from((*f).clone()),
                         &ctype,
                         on_prog,
+                        abort,
                     )
                     .await;
+                    *abort_a.borrow_mut() = None;
                     match res {
                         Ok(_) => {
                             if let Some(r) = &row {
@@ -425,9 +432,7 @@ pub fn upload_dialog(ctx: &VaultCtx, folder: String, preset: Option<Vec<File>>) 
     };
 
     let buttons = vec![
-        DialogButton::new("Abbrechen", Some("false"), Kind::Tonal)
-            .disabled(cancel_disabled.clone())
-            .on_click(cancel_click),
+        DialogButton::new("Abbrechen", Some("false"), Kind::Tonal).on_click(cancel_click),
         DialogButton::new("Hochladen", None, Kind::Filled)
             .disabled(go_disabled.clone())
             .on_click(go_click),
