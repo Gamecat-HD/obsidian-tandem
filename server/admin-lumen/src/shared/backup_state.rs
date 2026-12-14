@@ -1,12 +1,28 @@
 //! Port app.js 1245-1290 (Sicherungs-Zustand für Übersicht und Sicherungen).
 use crate::core::fmt::{fmt_abs, fmt_date_utc, fmt_rel, plural};
-use crate::core::http::{enc, post};
-use crate::core::json::J;
+use crate::core::http::{enc, post, ApiError};
+use crate::core::json::{text, J};
+use crate::core::task::BoxFut;
 use crate::ui::btn::Btn;
 use crate::ui::toast::{toast_opts, ToastKind, ToastOpts};
 use serde_json::Value;
 
 pub const DAY: f64 = 86400.0;
+
+/// JS-Truthiness eines JSON-Werts (`!b`, `b.label`, `b.last || null`) auf
+/// rohem Wert: null/false/0/leerer String sind falsch, Arrays/Objekte wahr.
+fn js_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n
+            .as_f64()
+            .map(|f| f != 0.0 && !f.is_nan())
+            .unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
 
 pub fn is_safety(b: &Value) -> bool {
     if b.is_null() || b.s("kind") != "manual" {
@@ -19,15 +35,22 @@ pub fn is_safety(b: &Value) -> bool {
 }
 
 pub fn backup_title(b: &Value) -> String {
-    if b.is_null() {
+    if !js_truthy(b) {
         return "–".to_string();
     }
     if is_safety(b) {
         return "Sicherheitskopie".to_string();
     }
-    let label = b.s("label");
-    if !label.is_empty() {
-        return label;
+    // JS `if (b.label)`: nur Skalare werten (API liefert String/null-Label);
+    // 0/false fallen durch statt als "0"/"false" im Titel zu landen.
+    if let Some(label) = b.get("label") {
+        if js_truthy(label) {
+            match label {
+                Value::String(s) => return s.clone(),
+                Value::Number(_) | Value::Bool(_) => return text(label),
+                _ => {}
+            }
+        }
     }
     if b.s("kind") == "auto" {
         format!("Automatisch, {}", fmt_date_utc(b.f("created")))
@@ -48,7 +71,13 @@ pub fn backup_when(b: &Value) -> String {
 /// Alter in Sekunden.
 pub fn backup_age(b: &Value) -> f64 {
     // automatische: ab Ende des Tages gerechnet wäre zu optimistisch – Erstellung kurz nach 0 Uhr UTC
-    js_sys::Date::now() / 1000.0 - b.f("created")
+    // JS `Number(b.created)`: explizit null/leer = 0, fehlend bleibt NaN (`J::f`).
+    let created = match b.get("created") {
+        Some(Value::Null) => 0.0,
+        Some(Value::String(s)) if s.trim().is_empty() => 0.0,
+        _ => b.f("created"),
+    };
+    js_sys::Date::now() / 1000.0 - created
 }
 
 #[derive(Clone, Debug)]
@@ -61,13 +90,16 @@ pub struct BackupHealth {
 }
 
 pub fn backup_health(b: &Value) -> Option<BackupHealth> {
-    if b.is_null() {
+    if !js_truthy(b) {
         return None;
     }
     let last = b.o("last");
     let last_auto = b.o("lastAuto");
-    let has_last = !last.is_null();
-    let has_last_auto = !last_auto.is_null();
+    // JS `b.last || null`: Wahrheit über den Rohwert, nicht nur über
+    // Objekte (`o()`); truthy Nicht-Objekte laufen mit leerem `last`
+    // weiter (kind/created fehlen wie in JS).
+    let has_last = b.get("last").map(js_truthy).unwrap_or(false);
+    let has_last_auto = b.get("lastAuto").map(js_truthy).unwrap_or(false);
     let auto = b.b("auto");
 
     if !has_last {
@@ -146,26 +178,47 @@ pub fn backup_health(b: &Value) -> Option<BackupHealth> {
     })
 }
 
-/// "Jetzt sichern": POST backups, Toast mit Link, dann `on_done(backup)`.
-pub async fn backup_now(btn: &Btn, on_done: Option<Box<dyn FnOnce(Value)>>) {
+/// "Jetzt sichern" mit asynchronem Folge-Schritt (JS app.js:1284-1289):
+/// POST backups, Toast mit Link, dann `await on_done(backup)` innerhalb
+/// von `busy`, sodass Knopf/Fokus bis zum Ende des Folge-Schritts (z. B.
+/// Neuladen) gesperrt bleiben. POST-Fehler wird durch `busy` an den
+/// Aufrufer propagiert (Fehler-Toast entsteht zusätzlich in `http`).
+pub async fn backup_now_async(
+    btn: &Btn,
+    on_done: Option<Box<dyn FnOnce(Value) -> BoxFut<()>>>,
+) -> Result<(), ApiError> {
     btn.busy(
         Some("Sichere …"),
         async move {
-            if let Ok(b) = post("backups", serde_json::json!({})).await {
-                toast_opts(
-                    "Sicherung angelegt",
-                    ToastKind::Ok,
-                    ToastOpts {
-                        href: Some(format!("#/backups/{}", enc(&b.s("name")))),
-                        link_text: Some("Ansehen".to_string()),
-                        ..Default::default()
-                    },
-                );
-                if let Some(f) = on_done {
-                    f(b);
-                }
+            let b = post("backups", serde_json::json!({})).await?;
+            toast_opts(
+                "Sicherung angelegt",
+                ToastKind::Ok,
+                ToastOpts {
+                    href: Some(format!("#/backups/{}", enc(&b.s("name")))),
+                    link_text: Some("Ansehen".to_string()),
+                    ..Default::default()
+                },
+            );
+            if let Some(f) = on_done {
+                f(b).await;
             }
+            Ok(())
         },
     )
-    .await;
+    .await
+}
+
+/// Bestehende Signatur (Vertrag): synchroner Callback, der sofort läuft
+/// und nichts abwarten kann; Fehlerstill wie bisher (Toast in `http`).
+/// Für JS-`await onDone(b)` und Fehler-Propagation `backup_now_async`
+/// verwenden (Verdrahtung beim Aufrufer siehe Bericht, NEEDS).
+pub async fn backup_now(btn: &Btn, on_done: Option<Box<dyn FnOnce(Value)>>) {
+    let on_done: Option<Box<dyn FnOnce(Value) -> BoxFut<()>>> = on_done.map(|f| {
+        Box::new(move |b: Value| -> BoxFut<()> {
+            f(b);
+            Box::pin(async {})
+        }) as Box<dyn FnOnce(Value) -> BoxFut<()>>
+    });
+    let _ = backup_now_async(btn, on_done).await;
 }
