@@ -251,6 +251,37 @@ pub async fn download_url(url: &str, filename: &str) -> bool {
     let _ = a.remove();
     true
 }
+/// Griff zum Abbrechen eines laufenden Uploads (wie `xhr.abort()` in app.js).
+#[derive(Clone)]
+pub struct UploadAbort {
+    slot: Rc<RefCell<Option<XmlHttpRequest>>>,
+    cancelled: Rc<std::cell::Cell<bool>>,
+}
+
+impl UploadAbort {
+    pub fn new() -> Self {
+        UploadAbort {
+            slot: Rc::new(RefCell::new(None)),
+            cancelled: Rc::new(std::cell::Cell::new(false)),
+        }
+    }
+
+    /// Bricht den laufenden XHR ab; idempotent, harmlos wenn schon fertig.
+    pub fn abort(&self) {
+        self.cancelled.set(true);
+        let xhr = self.slot.borrow().clone();
+        if let Some(x) = xhr {
+            let _ = x.abort();
+        }
+    }
+}
+
+impl Default for UploadAbort {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Upload per XMLHttpRequest mit Fortschritt `(geladen, gesamt)`; gleiche
 /// Fehler-/401-Regeln wie `api`. `method` meist Put oder Post.
 pub async fn upload(
@@ -260,12 +291,40 @@ pub async fn upload(
     content_type: &str,
     on_progress: impl Fn(f64, f64) + 'static,
 ) -> Result<Value, ApiError> {
+    upload_abortable(
+        path,
+        method,
+        body,
+        content_type,
+        on_progress,
+        UploadAbort::new(),
+    )
+    .await
+}
+
+/// Wie `upload`, aber über `abort` abbrechbar. Ein Abbruch liefert
+/// `status: 0`, `message: "Abgebrochen"`, `data: {"error": "Abgebrochen", "aborted": true}`.
+pub async fn upload_abortable(
+    path: &str,
+    method: Method,
+    body: wasm_bindgen::JsValue,
+    content_type: &str,
+    on_progress: impl Fn(f64, f64) + 'static,
+    abort: UploadAbort,
+) -> Result<Value, ApiError> {
     let url = format!("{API}{path}");
     let method = method.as_str();
     let on_progress: Rc<dyn Fn(f64, f64)> = Rc::new(on_progress);
     for _attempt in 0..2 {
-        let (status, data) =
-            xhr_upload_once(&url, method, &body, content_type, on_progress.clone()).await?;
+        let (status, data) = xhr_upload_once(
+            &url,
+            method,
+            &body,
+            content_type,
+            on_progress.clone(),
+            Some(&abort),
+        )
+        .await?;
         if status == 401 {
             require_login("expired").await;
             continue;
@@ -349,10 +408,14 @@ async fn xhr_upload_once(
     body: &JsValue,
     content_type: &str,
     on_progress: Rc<dyn Fn(f64, f64)>,
+    abort: Option<&UploadAbort>,
 ) -> Result<(u16, Value), ApiError> {
     let xhr = XmlHttpRequest::new().map_err(|_| connection_error(true))?;
     xhr.open(method, url)
         .map_err(|_| connection_error(true))?;
+    if let Some(a) = abort {
+        *a.slot.borrow_mut() = Some(xhr.clone());
+    }
     let _ = xhr.set_request_header("X-Tandem-Admin", "1");
     let _ = xhr.set_request_header("Content-Type", content_type);
     let _ = xhr.set_request_header("Accept", "application/json");
@@ -378,10 +441,14 @@ async fn xhr_upload_once(
             let x = x_load.clone();
             let up = up_load.clone();
             let ph = ph_load.clone();
+            let ab = abort.cloned();
             let resolve_load = resolve.clone();
             let onload = Closure::once_into_js(move || {
                 let _ = up.set_onprogress(None);
                 ph.borrow_mut().take();
+                if let Some(a) = &ab {
+                    a.slot.borrow_mut().take();
+                }
                 let status = x.status().unwrap_or(0);
                 let txt = x.response_text().ok().flatten().unwrap_or_default();
                 resolve_with(&resolve_load, &[0.into(), status.into(), txt.into()]);
@@ -392,10 +459,14 @@ async fn xhr_upload_once(
             let x_err = xhr.clone();
             let up_err = upload.clone();
             let ph_err = prog_holder.clone();
+            let ab = abort.cloned();
             let resolve_err = resolve.clone();
             let onerror = Closure::once_into_js(move || {
                 let _ = up_err.set_onprogress(None);
                 ph_err.borrow_mut().take();
+                if let Some(a) = &ab {
+                    a.slot.borrow_mut().take();
+                }
                 let _ = x_err.status();
                 resolve_with(&resolve_err, &[1.into()]);
             });
@@ -404,13 +475,26 @@ async fn xhr_upload_once(
             // Abbruch
             let up_abort = upload.clone();
             let ph_abort = prog_holder.clone();
+            let ab = abort.cloned();
             let resolve_abort = resolve.clone();
             let onabort = Closure::once_into_js(move || {
                 let _ = up_abort.set_onprogress(None);
                 ph_abort.borrow_mut().take();
+                if let Some(a) = &ab {
+                    a.slot.borrow_mut().take();
+                }
                 resolve_with(&resolve_abort, &[2.into()]);
             });
             xhr.set_onabort(Some(onabort.unchecked_ref()));
+
+            // Schon vor dem Senden abgebrochen?
+            if abort.map(|a| a.cancelled.get()).unwrap_or(false) {
+                if let Some(a) = abort {
+                    a.slot.borrow_mut().take();
+                }
+                resolve_with(&resolve, &[2.into()]);
+                return;
+            }
 
             // x.send(body) dynamisch, damit jeder JsValue-Typ (Blob, Uint8Array, ...) geht.
             let sent = js_sys::Reflect::get(&xhr, &JsValue::from_str("send"))
@@ -419,15 +503,20 @@ async fn xhr_upload_once(
                 .map(|f| f.call1(&xhr, body).is_ok())
                 .unwrap_or(false);
             if !sent {
+                if let Some(a) = abort {
+                    a.slot.borrow_mut().take();
+                }
                 resolve_with(&resolve, &[1.into()]);
             }
         };
         js_sys::Promise::new(&mut exec)
     };
 
-    let val = JsFuture::from(promise)
-        .await
-        .map_err(|_| connection_error(true))?;
+    let val = JsFuture::from(promise).await;
+    if let Some(a) = abort {
+        a.slot.borrow_mut().take();
+    }
+    let val = val.map_err(|_| connection_error(true))?;
     let arr = val
         .dyn_into::<js_sys::Array>()
         .map_err(|_| connection_error(true))?;
@@ -441,7 +530,7 @@ async fn xhr_upload_once(
         2 => Err(ApiError {
             status: 0,
             message: "Abgebrochen".to_string(),
-            data: json!({ "error": "Abgebrochen" }),
+            data: json!({ "error": "Abgebrochen", "aborted": true }),
         }),
         _ => Err(connection_error(true)),
     }
