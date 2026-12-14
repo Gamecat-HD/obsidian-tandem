@@ -1,14 +1,23 @@
 //! Port von `copyText` ohne Knopf-Rückmeldung (die macht `ui::btn`).
+//! `copy_text_in` nimmt den Zielbereich wie JS `btn.closest('dialog')`.
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Document, Element, HtmlElement, HtmlTextAreaElement};
+use web_sys::{Document, Element, HtmlTextAreaElement};
 
 /// In die Zwischenablage kopieren; Rückfall über temporäre Textarea + execCommand.
+/// Ohne Knopf (JS `copyText(text)`) landet die Textarea im `body`.
 pub async fn copy_text(text: &str) -> bool {
+    copy_text_in(text, None).await
+}
+
+/// Wie `copy_text`, Rückfall-Textarea in `host` (JS: `btn.closest('dialog')`);
+/// `None` = ohne Knopf → `body`. Wichtig bei gestapelten modalen Dialogen:
+/// nur der eigene (oberste) Dialog ist nicht inert.
+pub async fn copy_text_in(text: &str, host: Option<&Element>) -> bool {
     if write_clipboard(text).await {
         return true;
     }
-    fallback_copy(text)
+    fallback_copy(text, host)
 }
 
 /// `navigator.clipboard.writeText(text)` und dessen Promise abwarten.
@@ -25,7 +34,8 @@ async fn write_clipboard(text: &str) -> bool {
     let Ok(res) = write.call1(&clip, &JsValue::from_str(text)) else { return false; };
     let promise: js_sys::Promise = match res.dyn_into::<js_sys::Promise>() {
         Ok(p) => p,
-        Err(v) => return v.as_bool().unwrap_or(false),
+        // Kein Promise (Spec-Verstoß): JS `await` darauf gilt als aufgelöst.
+        Err(_) => return true,
     };
     JsFuture::from(promise).await.is_ok()
 }
@@ -34,9 +44,9 @@ fn document() -> Option<Document> {
     web_sys::window().and_then(|w| w.document())
 }
 
-/// Rückfall wie im JS: unsichtbare Textarea in offenen Dialog bzw. body hängen,
-/// `select()`, `document.execCommand('copy')`, danach entfernen.
-fn fallback_copy(text: &str) -> bool {
+/// Rückfall wie im JS: unsichtbare Textarea in `host` (Knopf-Dialog) bzw.
+/// body hängen, `select()`, `document.execCommand('copy')`, danach entfernen.
+fn fallback_copy(text: &str, host: Option<&Element>) -> bool {
     let Some(doc) = document() else { return false; };
     let Ok(el) = doc.create_element("textarea") else { return false; };
     let Ok(ta) = el.dyn_into::<HtmlTextAreaElement>() else { return false; };
@@ -46,8 +56,13 @@ fn fallback_copy(text: &str) -> bool {
     let _ = ta.set_attribute("style", "position:fixed;top:0;left:0;opacity:0;pointer-events:none;");
     ta.set_value(text);
 
-    let host = open_dialog(&doc).or_else(|| doc.body().map(|b| b.unchecked_into::<HtmlElement>()));
-    let Some(host) = host else { return false; };
+    let host: Element = match host {
+        Some(h) => h.clone(),
+        None => match doc.body() {
+            Some(b) => b.unchecked_into::<Element>(),
+            None => return false,
+        },
+    };
     if host.append_child(ta.as_ref() as &Element).is_err() {
         return false;
     }
@@ -55,11 +70,6 @@ fn fallback_copy(text: &str) -> bool {
     let ok = exec_copy(&doc);
     let _ = ta.remove();
     ok
-}
-
-fn open_dialog(doc: &Document) -> Option<HtmlElement> {
-    let el = doc.query_selector("dialog[open]").ok().flatten()?;
-    el.dyn_into::<HtmlElement>().ok()
 }
 
 fn exec_copy(doc: &Document) -> bool {
