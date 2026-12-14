@@ -36,6 +36,10 @@ mod ui {
 const COOKIE: &str = "__Host-tandem-admin";
 const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self'; \
 connect-src 'self'; frame-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+/// CSP für die Lumen-Oberfläche (/admin2/): WASM und style-Attribute (z. B. Farbpunkte) erlaubt.
+const LUMEN_PAGE_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
+style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self'; \
+connect-src 'self'; frame-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 /// Für Dateien aus dem Vault: in einer Sandbox ohne Skripte (schützt z. B. vor SVG mit JavaScript).
 pub(crate) const RAW_CSP: &str = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
 const MAX_TEXT: usize = 5 << 20;
@@ -140,6 +144,12 @@ pub fn router() -> Router<App> {
         .route("/admin/", get(|s: State<App>, h: HeaderMap, u: axum::http::Uri| static_file(s, h, u, "index.html")))
         .route("/admin/app.css", get(|s: State<App>, h: HeaderMap, u: axum::http::Uri| static_file(s, h, u, "app.css")))
         .route("/admin/app.js", get(|s: State<App>, h: HeaderMap, u: axum::http::Uri| static_file(s, h, u, "app.js")))
+        .route("/admin2", get(|| async { Redirect::permanent("/admin2/") }))
+        .route("/admin2/", get(lumen_index))
+        .route("/admin2/app.css", get(lumen_css))
+        .route("/admin2/boot.js", get(lumen_boot))
+        .route("/admin2/admin.js", get(lumen_admin))
+        .route("/admin2/admin_bg.wasm", get(lumen_wasm))
         .nest("/admin/api", api)
         .layer(middleware::from_fn(security_headers))
 }
@@ -199,7 +209,41 @@ fn ui_source(app: &App, name: &str) -> String {
 }
 
 fn short_hash(s: &str) -> String {
-    sha256_hex(s.as_bytes())[..16].to_string()
+    short_hash_bytes(s.as_bytes())
+}
+
+fn short_hash_bytes(b: &[u8]) -> String {
+    sha256_hex(b)[..16].to_string()
+}
+
+/// Gemeinsame Antwort für statische Dateien: ETag, Cache-Control (nur passende `?v=<Hash>` dauerhaft) und 304.
+fn cached_response(
+    h: &HeaderMap,
+    uri: &axum::http::Uri,
+    body: std::borrow::Cow<'static, [u8]>,
+    ct: &'static str,
+    versioned_ok: bool,
+    etag: String,
+    csp: Option<&'static str>,
+) -> Response {
+    let versioned = versioned_ok
+        && uri.query().and_then(|q| q.strip_prefix("v=")).is_some_and(|v| v == etag.trim_matches('"'));
+    let cc = if versioned { "public, max-age=31536000, immutable" } else { "no-cache" };
+    let cache = [(header::CACHE_CONTROL, cc), (header::ETAG, etag.as_str())];
+    let mut res = if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+        (StatusCode::NOT_MODIFIED, cache).into_response()
+    } else {
+        let mut r = (cache, [(header::CONTENT_TYPE, ct)]).into_response();
+        *r.body_mut() = match body {
+            std::borrow::Cow::Borrowed(b) => Body::from(b),
+            std::borrow::Cow::Owned(v) => Body::from(v),
+        };
+        r
+    };
+    if let Some(c) = csp {
+        res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(c));
+    }
+    res
 }
 
 /// Statische Dateien. Cloudflare überschreibt `no-cache` bei .js/.css mit seiner Browser-Cache-TTL (4 h) –
@@ -219,16 +263,65 @@ async fn static_file(State(app): State<App>, h: HeaderMap, uri: axum::http::Uri,
         "app.css" => "text/css; charset=utf-8",
         _ => "text/javascript; charset=utf-8",
     };
-    // Nur die passende Version dauerhaft cachen (eine veraltete ?v= aus einem alten index.html nicht festnageln).
-    let versioned = name != "index.html"
-        && uri.query().and_then(|q| q.strip_prefix("v=")).is_some_and(|v| v == short_hash(&body))
-        && app.admin.ui_dir.is_none();
-    let cc = if versioned { "public, max-age=31536000, immutable" } else { "no-cache" };
-    let cache = [(header::CACHE_CONTROL, cc), (header::ETAG, etag.as_str())];
-    if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
-        return (StatusCode::NOT_MODIFIED, cache).into_response();
-    }
-    (cache, [(header::CONTENT_TYPE, ct)], body).into_response()
+    cached_response(
+        &h,
+        &uri,
+        std::borrow::Cow::Owned(body.into_bytes()),
+        ct,
+        name != "index.html" && app.admin.ui_dir.is_none(),
+        etag,
+        None,
+    )
+}
+
+async fn lumen_index(h: HeaderMap, u: axum::http::Uri) -> Response {
+    lumen_file(h, u, "index.html")
+}
+async fn lumen_css(h: HeaderMap, u: axum::http::Uri) -> Response {
+    lumen_file(h, u, "app.css")
+}
+async fn lumen_boot(h: HeaderMap, u: axum::http::Uri) -> Response {
+    lumen_file(h, u, "boot.js")
+}
+async fn lumen_admin(h: HeaderMap, u: axum::http::Uri) -> Response {
+    lumen_file(h, u, "admin.js")
+}
+async fn lumen_wasm(h: HeaderMap, u: axum::http::Uri) -> Response {
+    lumen_file(h, u, "admin_bg.wasm")
+}
+
+/// Statische Dateien der Lumen-Oberfläche (/admin2/). Eingebettet, eigene CSP.
+fn lumen_file(h: HeaderMap, uri: axum::http::Uri, name: &'static str) -> Response {
+    let (body, ct, versioned_ok): (std::borrow::Cow<'static, [u8]>, &'static str, bool) = if name == "admin_bg.wasm" {
+        (std::borrow::Cow::Borrowed(ui::LUMEN_ADMIN_BG_WASM), "application/wasm", true)
+    } else {
+        let mut s = match name {
+            "index.html" => ui::LUMEN_INDEX_HTML.to_string(),
+            "app.css" => ui::LUMEN_APP_CSS.to_string(),
+            "boot.js" => ui::LUMEN_BOOT_JS.to_string(),
+            _ => ui::LUMEN_ADMIN_JS.to_string(),
+        };
+        if name == "index.html" {
+            let assets: [(&str, &[u8]); 4] = [
+                ("app.css", ui::LUMEN_APP_CSS.as_bytes()),
+                ("boot.js", ui::LUMEN_BOOT_JS.as_bytes()),
+                ("admin.js", ui::LUMEN_ADMIN_JS.as_bytes()),
+                ("admin_bg.wasm", ui::LUMEN_ADMIN_BG_WASM),
+            ];
+            for (asset, src) in assets {
+                let v = short_hash_bytes(src);
+                s = s.replace(&format!("\"./{asset}\""), &format!("\"./{asset}?v={v}\""));
+            }
+        }
+        let ct = match name {
+            "index.html" => "text/html; charset=utf-8",
+            "app.css" => "text/css; charset=utf-8",
+            _ => "text/javascript; charset=utf-8",
+        };
+        (std::borrow::Cow::Owned(s.into_bytes()), ct, name != "index.html")
+    };
+    let etag = format!("\"{}\"", short_hash_bytes(&body));
+    cached_response(&h, &uri, body, ct, versioned_ok, etag, Some(LUMEN_PAGE_CSP))
 }
 
 // ── Fehler, Sitzung ──────────────────────────────────────────────────
