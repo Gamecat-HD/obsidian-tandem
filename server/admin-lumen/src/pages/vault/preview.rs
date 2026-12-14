@@ -42,6 +42,7 @@ pub fn render_blob(ctx: &VaultCtx, e: &Value) {
     let ctx_in = ctx.clone();
     ctx.file_pane.set(move || {
         let ctx = ctx_in;
+        let token = alive();
 
         // Vorschau je nach Dateityp.
         let preview: Option<View> = if is_img_ext(&ext) {
@@ -80,7 +81,7 @@ pub fn render_blob(ctx: &VaultCtx, e: &Value) {
             let region_view = region.view();
             let fetch_url = url.clone();
             let fetch_ext = ext.clone();
-            let token = alive();
+            let token = token.clone();
             spawn(async move {
                 let res = fetch_text(&fetch_url).await;
                 if !token.get() {
@@ -157,6 +158,7 @@ pub fn render_blob(ctx: &VaultCtx, e: &Value) {
         let change_name = name.clone();
         let change_input_id = input_id.clone();
         let change_btn = replace_btn.clone();
+        let change_token = token.clone();
         let input_view = el("input")
             .attr("type", "file")
             .attr("id", input_id.as_str())
@@ -176,6 +178,7 @@ pub fn render_blob(ctx: &VaultCtx, e: &Value) {
                 let name = change_name.clone();
                 let input_id = change_input_id.clone();
                 let replace_btn = change_btn.clone();
+                let token = change_token.clone();
                 spawn(async move {
                     let message = format!(
                         "„{name}“ wird durch „{fname}“ ({}) ersetzt. Der Pfad bleibt gleich; der alte Stand bleibt in den Sicherungen.",
@@ -183,6 +186,9 @@ pub fn render_blob(ctx: &VaultCtx, e: &Value) {
                     );
                     let body = el("p").child(message).build();
                     let ok = confirm_view("Anhang ersetzen", body, "Ersetzen", false).await;
+                    if !token.get() {
+                        return;
+                    }
                     if !ok {
                         if let Some(input) = dom::by_id(&input_id)
                             .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
@@ -197,6 +203,7 @@ pub fn render_blob(ctx: &VaultCtx, e: &Value) {
                     } else {
                         ftype
                     };
+                    let busy_token = token.clone();
                     replace_btn
                         .busy(None, async move {
                             let up_path = format!(
@@ -207,11 +214,20 @@ pub fn render_blob(ctx: &VaultCtx, e: &Value) {
                             let fval: JsValue = f.unchecked_into();
                             match upload(&up_path, Method::Post, fval, &ctype, |_, _| {}).await {
                                 Ok(_) => {
+                                    if !busy_token.get() {
+                                        return;
+                                    }
                                     toast("Anhang ersetzt", ToastKind::Ok);
                                     load::load_files(&ctx).await;
+                                    if !busy_token.get() {
+                                        return;
+                                    }
                                     doc::open_doc(&ctx, id, true).await;
                                 }
                                 Err(ex) => {
+                                    if !busy_token.get() {
+                                        return;
+                                    }
                                     toast(&ex.message, ToastKind::Error);
                                 }
                             }
