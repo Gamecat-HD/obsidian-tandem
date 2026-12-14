@@ -1,10 +1,12 @@
 //! Dialog „Token für …“: der nur einmal sichtbare Token mit
 //! Kopier-Knöpfen und curl-Beispiel — JS `tokenDialog` (app.js 2308-2324).
 use lumen::{el, fragment};
+use wasm_bindgen::JsCast;
+use web_sys::Element;
 
-use crate::core::clipboard::copy_text;
+use crate::core::clipboard::copy_text_in;
 use crate::ui::btn::Kind;
-use crate::ui::dialog::{open_dialog, DialogButton, DialogSpec};
+use crate::ui::dialog::{open_dialog, DialogButton, DialogCtl, DialogSpec};
 use crate::ui::toast::{toast, ToastKind};
 
 /// JS `tokenDialog(who, token, space)` (app.js 2308). Zeigt den Token
@@ -47,18 +49,18 @@ pub async fn token_dialog(who: &str, token: &str, space: Option<&str>) {
     let curl_button = curl.clone();
     let example_button = DialogButton::new("Beispiel kopieren", None, Kind::Tonal)
         .left()
-        .on_click(move |_| {
+        .on_click(move |ctl| {
             let curl = curl_button.clone();
             Box::pin(async move {
-                copy_with_feedback(&curl).await;
+                copy_with_feedback(&ctl, &curl).await;
             })
         });
     let token_button_text = token.to_string();
     let token_button = DialogButton::new("Token kopieren", None, Kind::Tonal).on_click(
-        move |_| {
+        move |ctl| {
             let text = token_button_text.clone();
             Box::pin(async move {
-                copy_with_feedback(&text).await;
+                copy_with_feedback(&ctl, &text).await;
             })
         },
     );
@@ -80,8 +82,11 @@ pub async fn token_dialog(who: &str, token: &str, space: Option<&str>) {
 /// kann weder das ergebnisabhängige „Kopiert“/„Nicht möglich“ des JS-Knopfs
 /// noch dessen 1,6-s-Anzeige nach dem Kopieren abbilden — daher Toast wie
 /// im JS-Zweig von `copyText` ohne Knopf.
-async fn copy_with_feedback(text: &str) {
-    if copy_text(text).await {
+async fn copy_with_feedback(ctl: &DialogCtl, text: &str) {
+    // Rückfall-Textarea in den eigenen Dialog hängen (JS `btn.closest('dialog')`),
+    // nicht in den body — der ist unter einem modalen Dialog inert.
+    let dlg = ctl.element().map(|d| d.unchecked_into::<Element>());
+    if copy_text_in(text, dlg.as_ref()).await {
         toast("Kopiert", ToastKind::Ok);
     } else {
         toast(
