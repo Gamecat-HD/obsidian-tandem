@@ -40,7 +40,12 @@ pub fn service_el(ctx: &ServicesCtx, service: &Value) -> View {
     let initially_open = svc::is_open(&id);
     let details_id = uid("service");
 
-    let row_alive = alive();
+    // Aktions-Region: Das `alive()`-Token in ihrem Inhalt (unten im
+    // `set`) wird erst falsch, wenn die Region entsorgt wird — anders als
+    // ein `alive()` hier, das im Loader-Future ohne Rahmen immer wahr
+    // bliebe. Der Umschalt-Knopf hält die Region am Leben (wie bei
+    // `details_region`), solange die Zeile im Baum steht.
+    let menu_region = Region::new();
     let open_sig = signal(initially_open);
     let hidden_sig = signal(!initially_open);
     let expanded_sig = signal(if initially_open {
@@ -82,6 +87,7 @@ pub fn service_el(ctx: &ServicesCtx, service: &Value) -> View {
     let toggle_ctx = ctx.clone();
     let toggle_service = service.clone();
     let toggle_id = id.clone();
+    let toggle_menu_region = menu_region.clone();
     let toggle = el("button")
         .class("person-toggle")
         .attr("type", "button")
@@ -89,6 +95,8 @@ pub fn service_el(ctx: &ServicesCtx, service: &Value) -> View {
         .attr("aria-controls", details_id.clone())
         .attr("data-key", key.clone())
         .onclick(move || {
+            // Hält `menu_region` am Leben, solange die Zeile besteht.
+            let _keep = &toggle_menu_region;
             let now = !toggle_open.get_untracked();
             toggle_open.set(now);
             toggle_expanded.set(if now {
@@ -181,9 +189,9 @@ pub fn service_el(ctx: &ServicesCtx, service: &Value) -> View {
         .child(status)
         .build();
 
-    // Aktions-Menü (app.js 2166-2185).
+    // Aktions-Menü (app.js 2166-2185). Der Inhalt läuft in der
+    // `menu_region`: `alive()` dort ist ans Entsorgen der Zeile gebunden.
     let menu_ctx = ctx.clone();
-    let menu_alive = row_alive.clone();
     let menu_id = id.clone();
     let menu_who = who.clone();
     let menu_key = key.clone();
@@ -192,11 +200,12 @@ pub fn service_el(ctx: &ServicesCtx, service: &Value) -> View {
     let menu_active = active.clone();
     let menu_memberships = memberships.clone();
     let actions_label = format!("Aktionen für {who}");
-    let actions = el("div")
-        .class("person-actions")
-        .child(menu_button(
+    menu_region.set(move || {
+        let row_alive = alive();
+        menu_button(
             &actions_label,
             move || {
+                let menu_alive = row_alive.clone();
                 let mut items: Vec<MenuItem> = Vec::new();
 
                 // Umbenennen …
@@ -408,7 +417,11 @@ pub fn service_el(ctx: &ServicesCtx, service: &Value) -> View {
                 items
             },
             MenuBtnOpts::default(),
-        ))
+        )
+    });
+    let actions = el("div")
+        .class("person-actions")
+        .child(menu_region.view())
         .build();
 
     let details = el("div")
