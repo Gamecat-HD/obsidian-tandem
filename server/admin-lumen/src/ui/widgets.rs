@@ -179,11 +179,20 @@ pub fn badge(text: &str, tone: Option<&str>) -> View {
     }
     b.child(text.to_string()).build()
 }
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TimeOpts {
     pub with_sec: bool,
     /// Relativ ("vor 3 min") statt absolut.
     pub rel: bool,
+}
+// Wie JS-`timeEl` ohne `opts.abs`: relativer Text ist der Standard.
+impl Default for TimeOpts {
+    fn default() -> Self {
+        Self {
+            with_sec: false,
+            rel: true,
+        }
+    }
 }
 /// `<time datetime title>` (Port von `timeEl`).
 /// Titel ist immer die absolute Zeit mit Sekunden (wie JS-Standard);
@@ -368,6 +377,13 @@ mod tests {
         assert!(!valid_hex_color("112233"));
         assert!(!valid_hex_color("#xyz"));
         assert!(!valid_hex_color(""));
+    }
+
+    #[test]
+    fn time_opts_standard_relativ_wie_js() {
+        let opts = TimeOpts::default();
+        assert!(opts.rel);
+        assert!(!opts.with_sec);
     }
 
     #[test]
