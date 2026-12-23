@@ -6,12 +6,14 @@ mod db;
 mod files_api;
 mod hub;
 mod metrics;
+mod proxy;
 mod server;
 mod tar;
 mod vault;
 mod webauthn;
 
 use anyhow::Result;
+use axum::serve::ListenerExt;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -172,11 +174,12 @@ fn main() -> Result<()> {
     }
     std::fs::create_dir_all(&cli.data)?;
     let db_path = cli.data.join("tandem.db");
-    let store = db::Store::open(&db_path)?;
+    let mut store = db::Store::open(&db_path)?;
 
     match cli.cmd {
         Cmd::Serve { listen } => {
-            // Zwei Worker genügen; hält den Speicherbedarf klein.
+            store.checkpoint_in_background()?;
+            // Zwei Worker genügen (vier waren nicht schneller, brauchten aber mehr Speicher).
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
             rt.block_on(serve(store, cli.data, listen))?;
         }
@@ -298,6 +301,9 @@ fn healthcheck(listen: &str) -> Result<()> {
 }
 
 async fn serve(store: db::Store, data: PathBuf, listen: String) -> Result<()> {
+    // Proxy-Vertrauen vor allem anderen prüfen: Tippfehler brechen den Start ab.
+    let proxies = proxy::init().map_err(|e| anyhow::anyhow!(e))?;
+    info!("Client-IP: {}", proxies.describe());
     let hub = hub::Hub::new(store, hub::Config::default());
     // Bereits gespeicherten Teil der laufenden Stunde übernehmen (Neustart mitten in der Stunde).
     {
@@ -329,6 +335,7 @@ async fn serve(store: db::Store, data: PathBuf, listen: String) -> Result<()> {
         });
     }
     let backup_dir = data.join("backups");
+    backup::remove_leftovers(&backup_dir);
     {
         let hub = hub.clone();
         tokio::spawn(async move {
@@ -347,28 +354,35 @@ async fn serve(store: db::Store, data: PathBuf, listen: String) -> Result<()> {
             let mut n: u64 = 0;
             loop {
                 t.tick().await;
-                hub.janitor();
-                // Kurz nach dem Start und dann stündlich: fehlt die heutige Sicherung, wird sie angelegt
-                // (also einmal am Tag, kurz nach Mitternacht UTC); täglich Snapshots ausdünnen.
-                if n % 360 == 30 {
-                    let st = hub.store.lock().unwrap_or_else(|e| e.into_inner());
-                    if n % 8640 == 30 {
-                        let _ = st.prune_snapshots();
+                // Alles blockierend und mit eigenen Verbindungen: Tippen geht währenddessen weiter.
+                hub::heavy(|| {
+                    hub.janitor();
+                    // Kurz nach dem Start und dann stündlich: fehlt die heutige Sicherung, wird sie angelegt
+                    // (also einmal am Tag, kurz nach Mitternacht UTC); täglich Snapshots ausdünnen.
+                    if n % 360 == 30 {
+                        if n % 8640 == 30 {
+                            let _ = hub.store.lock().unwrap_or_else(|e| e.into_inner()).prune_snapshots();
+                        }
+                        match backup::auto_backup(&hub, &backup_dir) {
+                            Ok(Some(p)) => info!("Sicherung: {}", p.display()),
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!("Sicherung fehlgeschlagen: {e}"),
+                        }
                     }
-                    match backup::auto_backup(&st, &backup_dir) {
-                        Ok(Some(p)) => info!("Sicherung: {}", p.display()),
-                        Ok(None) => {}
-                        Err(e) => tracing::warn!("Sicherung fehlgeschlagen: {e}"),
-                    }
-                }
+                });
                 n += 1;
             }
         });
     }
-    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    // TCP_NODELAY: Sonst hält der Kernel kleine Frames zurück, bis die Gegenseite das vorige Paket bestätigt
+    // hat (Nagle + verzögertes ACK, bis zu 40 ms je Runde).
+    let listener = tokio::net::TcpListener::bind(&listen).await?.tap_io(|io| {
+        let _ = io.set_nodelay(true);
+    });
     info!("tandem-server {} lauscht auf {listen}", env!("CARGO_PKG_VERSION"));
     let closing = hub.clone();
-    axum::serve(listener, server::router(app))
+    // ConnectInfo: Adresse der TCP-Gegenstelle für die Client-IP (proxy.rs)
+    axum::serve(listener, server::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async move {
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
             tokio::select! {

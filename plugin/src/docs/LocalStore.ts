@@ -22,13 +22,29 @@ function req<T>(r: IDBRequest<T>): Promise<T> {
 	});
 }
 
+interface Waiting<T> {
+	ok(v: T): void;
+	fail(e: unknown): void;
+}
+
+/** Mindestabstand zweier Transaktionen auf `docs` (ms). */
+const GET_EVERY = 8;
+const PUT_EVERY = 50;
+
+/**
+ * Zugriffe auf `docs` werden gebündelt: Der erste läuft sofort, alles, was währenddessen oder kurz danach dazukommt, teilt
+ * sich die nächste Transaktion. Bei Tausenden Docs kostet sonst das Öffnen der Transaktionen mehr als die Daten.
+ */
 export class LocalStore {
 	private db: IDBDatabase | null = null;
-	/** Vorhandene Schlüssel im ObjectStore `docs` – spart bei fehlenden Docs komplette IDB-Transaktionen. */
-	private keys: Set<string> | null = null;
-	/** Im selben Tick anfallende Schreibvorgänge in eine einzelne IDB-Transaktion zusammenfassen. */
-	private pendingPuts = new Map<string, { doc: StoredDoc; waiters: [() => void, (e: unknown) => void][] }>();
-	private flushScheduled = false;
+	private gets: ({ name: string } & Waiting<StoredDoc | undefined>)[] = [];
+	private puts = new Map<string, { doc: StoredDoc; waiting: Waiting<void>[] }>();
+	private reading = false;
+	private writing = false;
+	private getsAt = -Infinity;
+	private putsAt = -Infinity;
+	private getTimer: ReturnType<typeof setTimeout> | null = null;
+	private putTimer: ReturnType<typeof setTimeout> | null = null;
 	constructor(readonly dbName: string) {}
 
 	async open(): Promise<void> {
@@ -40,16 +56,14 @@ export class LocalStore {
 			if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta");
 		};
 		this.db = await req(r);
-		const all = (await req(this.store("docs", "readonly").getAllKeys())) as string[];
-		this.keys = new Set(all);
 	}
 
 	close() {
+		// Noch Wartendes in eine Transaktion geben; `close` lässt begonnene Transaktionen zu Ende laufen.
+		this.flushPuts();
+		this.flushGets();
 		this.db?.close();
 		this.db = null;
-		this.keys = null;
-		this.pendingPuts.clear();
-		this.flushScheduled = false;
 	}
 
 	private store(name: "docs" | "meta", mode: IDBTransactionMode) {
@@ -57,88 +71,134 @@ export class LocalStore {
 		return this.db.transaction(name, mode).objectStore(name);
 	}
 
-	/** Schnelle In-Memory-Prüfung, ob ein Doc überhaupt lokal gespeichert ist. */
-	has(name: string): boolean {
-		return this.pendingPuts.has(name) || (this.keys ? this.keys.has(name) : true);
-	}
-
 	async get(name: string): Promise<StoredDoc | undefined> {
-		const queued = this.pendingPuts.get(name);
-		if (queued) return queued.doc;
-		if (this.keys && !this.keys.has(name)) return undefined;
-		return req(this.store("docs", "readonly").get(name)) as Promise<StoredDoc | undefined>;
+		// Noch nicht geschriebener Stand ist der aktuelle (sonst läse man an ihm vorbei den alten).
+		const waiting = this.puts.get(name);
+		if (waiting) return waiting.doc;
+		return new Promise((ok, fail) => {
+			this.gets.push({ name, ok, fail });
+			this.nextGets();
+		});
 	}
 
-	/** Prüft für viele Docs in einer einzigen IDB-Transaktion, welche bereits eine Grundlage (`base`) haben. */
-	async hasBaseMany(names: string[]): Promise<string[]> {
-		const out: string[] = [];
-		const toRead: string[] = [];
-		for (const name of names) {
-			const queued = this.pendingPuts.get(name);
-			if (queued) {
-				if (queued.doc.base !== undefined) out.push(name);
-				continue;
-			}
-			if (this.keys && !this.keys.has(name)) continue;
-			toRead.push(name);
+	private nextGets() {
+		if (this.reading || this.getTimer !== null || !this.gets.length) return;
+		const wait = this.getsAt + GET_EVERY - performance.now();
+		if (wait <= 0) return this.flushGets();
+		this.getTimer = setTimeout(() => {
+			this.getTimer = null;
+			if (!this.reading) this.flushGets();
+		}, wait);
+	}
+
+	private nextPuts() {
+		if (this.writing || this.putTimer !== null || !this.puts.size) return;
+		const wait = this.putsAt + PUT_EVERY - performance.now();
+		if (wait <= 0) return this.flushPuts();
+		this.putTimer = setTimeout(() => {
+			this.putTimer = null;
+			if (!this.writing) this.flushPuts();
+		}, wait);
+	}
+
+	/** Wartendes jetzt schreiben, nicht erst nach dem Mindestabstand (Beenden, App im Hintergrund). */
+	flush() {
+		if (this.putTimer !== null) clearTimeout(this.putTimer);
+		this.putTimer = null;
+		if (!this.writing) this.flushPuts();
+	}
+
+	private flushGets() {
+		if (!this.gets.length) return;
+		const batch = this.gets;
+		this.gets = [];
+		let os: IDBObjectStore;
+		try {
+			os = this.store("docs", "readonly");
+		} catch (e) {
+			for (const g of batch) g.fail(e);
+			return;
 		}
-		if (!toRead.length) return out;
-		const os = this.store("docs", "readonly");
-		const recs = await Promise.all(toRead.map((n) => req(os.get(n)) as Promise<StoredDoc | undefined>));
-		for (let i = 0; i < toRead.length; i++) if (recs[i]?.base !== undefined) out.push(toRead[i]);
-		return out;
+		this.reading = true;
+		this.getsAt = performance.now();
+		const done = () => {
+			this.reading = false;
+			this.nextGets();
+		};
+		os.transaction.oncomplete = os.transaction.onabort = done;
+		for (const g of batch) {
+			const r = os.get(g.name);
+			r.onsuccess = () => g.ok(r.result as StoredDoc | undefined);
+			r.onerror = () => g.fail(r.error);
+		}
 	}
 
-	put(doc: StoredDoc): Promise<void> {
-		if (!this.db) return Promise.reject(new Error("LocalStore nicht geöffnet"));
-		this.keys?.add(doc.name);
-		return new Promise<void>((ok, fail) => {
-			let entry = this.pendingPuts.get(doc.name);
-			if (entry) {
-				entry.doc = doc;
-				entry.waiters.push([ok, fail]);
-			} else {
-				this.pendingPuts.set(doc.name, { doc, waiters: [[ok, fail]] });
-			}
-			if (!this.flushScheduled) {
-				this.flushScheduled = true;
-				queueMicrotask(() => this.flushPuts());
-			}
+	/** Namen aller gespeicherten Docs mit diesem Anfang (ohne die Inhalte zu lesen). */
+	async names(prefix: string): Promise<string[]> {
+		return (await req(this.store("docs", "readonly").getAllKeys(IDBKeyRange.bound(prefix, prefix + "\uffff")))) as string[];
+	}
+
+	async put(doc: StoredDoc): Promise<void> {
+		return new Promise((ok, fail) => {
+			const p = this.puts.get(doc.name);
+			// Wartet schon ein älterer Stand desselben Docs, genügt der neue.
+			if (p) {
+				p.doc = doc;
+				p.waiting.push({ ok, fail });
+			} else this.puts.set(doc.name, { doc, waiting: [{ ok, fail }] });
+			this.nextPuts();
 		});
 	}
 
 	private flushPuts() {
-		this.flushScheduled = false;
-		if (!this.pendingPuts.size) return;
-		const batch = [...this.pendingPuts.values()];
-		this.pendingPuts.clear();
-		if (!this.db) {
-			const err = new Error("LocalStore nicht geöffnet");
-			for (const b of batch) for (const [, fail] of b.waiters) fail(err);
+		if (!this.puts.size) return;
+		const batch = [...this.puts.values()];
+		this.puts.clear();
+		let os: IDBObjectStore;
+		try {
+			os = this.store("docs", "readwrite");
+		} catch (e) {
+			for (const p of batch) for (const w of p.waiting) w.fail(e);
 			return;
 		}
-		try {
-			const tx = this.db.transaction("docs", "readwrite");
-			const os = tx.objectStore("docs");
-			for (const b of batch) os.put(b.doc);
-			tx.oncomplete = () => {
-				for (const b of batch) for (const [ok] of b.waiters) ok();
-			};
-			tx.onerror = tx.onabort = () => {
-				for (const b of batch) for (const [, fail] of b.waiters) fail(tx.error);
-			};
-		} catch (e) {
-			for (const b of batch) for (const [, fail] of b.waiters) fail(e);
+		this.writing = true;
+		this.putsAt = performance.now();
+		const tx = os.transaction;
+		const end = (settle: (w: Waiting<void>) => void) => {
+			this.writing = false;
+			for (const p of batch) for (const w of p.waiting) settle(w);
+			this.nextPuts();
+		};
+		// Erst mit der Transaktion ist alles gespeichert: Scheitert ein Eintrag, verwirft IndexedDB auch die anderen.
+		tx.oncomplete = () => end((w) => w.ok());
+		tx.onabort = () => {
+			if (batch.length === 1) return end((w) => w.fail(tx.error));
+			// Ein Eintrag darf die anderen nicht mitreißen (z. B. Speicher voll): einzeln wiederholen.
+			void (async () => {
+				for (const p of batch) {
+					try {
+						await req(this.store("docs", "readwrite").put(p.doc));
+						for (const w of p.waiting) w.ok();
+					} catch (e) {
+						for (const w of p.waiting) w.fail(e);
+					}
+				}
+				end(() => {});
+			})();
+		};
+		for (const p of batch) {
+			try {
+				os.put(p.doc);
+			} catch (e) {
+				// Nicht speicherbarer Wert: nur dieser Eintrag scheitert.
+				for (const w of p.waiting.splice(0)) w.fail(e);
+			}
 		}
 	}
 
 	async delete(name: string): Promise<void> {
-		const queued = this.pendingPuts.get(name);
-		if (queued) {
-			this.pendingPuts.delete(name);
-			for (const [ok] of queued.waiters) ok();
-		}
-		this.keys?.delete(name);
+		// Reihenfolge wahren: Wartendes vorher in seine Transaktion geben.
+		this.flushPuts();
 		await req(this.store("docs", "readwrite").delete(name));
 	}
 
@@ -148,6 +208,12 @@ export class LocalStore {
 
 	async setMeta(key: string, value: unknown): Promise<void> {
 		await req(this.store("meta", "readwrite").put(value, key));
+	}
+
+	/** Mehrere Werte, die nur zusammen gelten: alle oder keiner. */
+	async setMetas(values: Record<string, unknown>): Promise<void> {
+		const s = this.store("meta", "readwrite");
+		await Promise.all(Object.entries(values).map(([k, v]) => req(s.put(v, k))));
 	}
 
 	/** Wie `setMeta`, wartet aber, bis der Wert sicher gespeichert ist – für Werte, die einen Absturz überstehen müssen. */
@@ -163,16 +229,8 @@ export class LocalStore {
 
 	/** Alles löschen (Space wechseln / Neu einrichten). */
 	async clear(): Promise<void> {
-		for (const b of this.pendingPuts.values()) for (const [ok] of b.waiters) ok();
-		this.pendingPuts.clear();
-		this.keys?.clear();
-		if (!this.db) throw new Error("LocalStore nicht geöffnet");
-		const tx = this.db.transaction(["docs", "meta"], "readwrite");
-		tx.objectStore("docs").clear();
-		tx.objectStore("meta").clear();
-		await new Promise<void>((ok, fail) => {
-			tx.oncomplete = () => ok();
-			tx.onerror = tx.onabort = () => fail(tx.error);
-		});
+		this.flushPuts();
+		await req(this.store("docs", "readwrite").clear());
+		await req(this.store("meta", "readwrite").clear());
 	}
 }

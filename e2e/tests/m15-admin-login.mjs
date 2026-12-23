@@ -69,7 +69,8 @@ function softKey(origin, rpId) {
 }
 
 export default async function () {
-	const server = await startServer({ rust: true });
+	// Der Test spielt einen Proxy auf localhost, der CF-Connecting-IP setzt (sonst zählt die Verbindungsadresse).
+	const server = await startServer({ rust: true, env: { TANDEM_TRUSTED_PROXIES: "127.0.0.1,::1", TANDEM_CLIENT_IP_HEADER: "cf-connecting-ip" } });
 	// Wie im Browser: Host localhost (WebAuthn-rpId), Origin passend
 	const base = server.url.replace("127.0.0.1", "localhost");
 	const origin = base;
@@ -177,6 +178,33 @@ export default async function () {
 		const audit = (await call("GET", "/audit", null, pk.cookie)).json;
 		const actions = (audit.items ?? audit).map((x) => x.action);
 		check(actions.includes("passkey.add") && actions.includes("login.failed"), "Anmeldungen und Passkey stehen im Protokoll");
+		const items = audit.items ?? audit;
+		check(!items.some((x) => x.user === "niemand"), "Fehlversuche mit unbekannter Kennung füllen das Protokoll nicht");
+		check(items.some((x) => x.action === "login" && x.ip === "10.0.0.2"), "Client-IP vom vertrauten Proxy (CF-Connecting-IP) im Protokoll");
+		// „Nur Passkey“ (L4): Code wird nach richtigem Passwort nicht mehr angeboten und abgelehnt
+		const only = await call("PUT", "/passkey-only", { on: true }, pk.cookie);
+		check(only.status === 200 && only.json.on === true, "„Anmeldung nur mit Passkey“ eingeschaltet");
+		const t4 = (await call("POST", "/login", { user: "alice", password: "e2e-admin-passwort" })).json;
+		check(JSON.stringify(t4.methods) === '["passkey"]' && t4.passkeyOnly === true, "nur Passkey: nach dem Passwort nur Passkey angeboten");
+		const viaCode = await call("POST", "/login/totp", { ticket: t4.ticket, code: totp(s2.secret, Date.now() / 1000 + 30) });
+		check(viaCode.status === 403 && !viaCode.cookie, "nur Passkey: Anmeldung per Code abgelehnt");
+		const last = await call("DELETE", `/passkeys/${encodeURIComponent(key.id)}`, null, pk.cookie);
+		check(last.status === 409, "letzter Passkey bei „Nur Passkey“ nicht entfernbar");
+
+		// Erneute Bestätigung (L5) per Passkey: Challenge an die Sitzung gebunden, Herkunft geprüft
+		const ro = (await call("POST", "/reauth/options", null, pk.cookie)).json;
+		check(JSON.stringify(ro.methods) === '["passkey"]' && ro.passkey?.challenge, "Bestätigung: bei „Nur Passkey“ nur Passkey");
+		const roCode = await call("POST", "/reauth", { password: "e2e-admin-passwort", code: totp(s2.secret) }, pk.cookie);
+		check(roCode.status === 403, "Bestätigung per Code bei „Nur Passkey“ abgelehnt");
+		const roEvil = await call("POST", "/reauth", { credential: key.get(ro.passkey, { o: "https://evil.example" }) }, pk.cookie);
+		check(roEvil.status === 400, "Bestätigung: Passkey-Antwort für fremde Herkunft abgelehnt");
+		const ro2 = (await call("POST", "/reauth/options", null, pk.cookie)).json;
+		const roOk = await call("POST", "/reauth", { credential: key.get(ro2.passkey) }, pk.cookie);
+		check(roOk.status === 200 && roOk.json.until > Date.now() / 1000, "Bestätigung per Passkey");
+		check((await call("GET", "/reauth/check", null, pk.cookie)).status === 204, "Bestätigung gilt");
+		const offAgain = await call("PUT", "/passkey-only", { on: false }, pk.cookie);
+		check(offAgain.status === 200 && offAgain.json.on === false, "„Anmeldung nur mit Passkey“ ausgeschaltet");
+
 		const del = await call("DELETE", `/passkeys/${encodeURIComponent(key.id)}`, null, pk.cookie);
 		check(del.status === 204, "Passkey entfernt");
 	} finally {

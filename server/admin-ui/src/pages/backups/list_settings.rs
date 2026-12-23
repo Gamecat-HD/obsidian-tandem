@@ -1,0 +1,396 @@
+//! Einstellungen der Aufbewahrung (app.js 5177-5245):
+//! settingsForm, saveSettings (repaint macht `ListState::repaint_focus`).
+use super::ctx::ListState;
+use super::retention;
+use crate::core::dom;
+use crate::core::fmt::{fmt_date_utc, fmt_date_utc_short, fmt_num, fmt_time, plural};
+use crate::core::http::{api, Method, Opts};
+use crate::core::json::{text, J};
+use crate::core::task::spawn;
+use crate::ui::btn::{Btn, BtnOpts, Kind};
+use crate::ui::dialog::confirm_view;
+use crate::ui::toast::{toast, ToastKind};
+use lumivy::{el, fragment, view, View};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::rc::Rc;
+use wasm_bindgen::JsCast;
+use web_sys::HtmlInputElement;
+
+/// Cursor im Zahlenfeld ans Ende setzen: Lumivy setzt nur das value-Attribut,
+/// daher die value-Property nach dem Repaint neu zuweisen (wie app.js `h()`).
+fn caret_to_end(id: &str) {
+    if let Some(el) = dom::by_id(id) {
+        if let Ok(input) = el.dyn_into::<HtmlInputElement>() {
+            let v = input.value();
+            input.set_value("");
+            input.set_value(&v);
+        }
+    }
+}
+
+/// Startwert eines Zahlenfelds: `String(draft[key] ?? 0)`.
+fn draft_num_text(draft: &Value, key: &str) -> String {
+    match draft.get(key) {
+        Some(Value::Null) | None => "0".to_string(),
+        Some(v) => text(v),
+    }
+}
+
+/// `draft[key] = v` ohne Panik, falls `draft` kein Objekt ist.
+fn draft_set(state: &ListState, key: &str, v: Value) {
+    let mut d = state.draft.borrow_mut();
+    if !d.is_object() {
+        *d = json!({});
+    }
+    if let Value::Object(map) = &mut *d {
+        map.insert(key.to_string(), v);
+    }
+}
+
+/// Formular `#bk-settings` (JS `settingsForm`).
+pub fn settings_form(
+    state: Rc<ListState>,
+    autos: Vec<Value>,
+    settings: Value,
+    changed: bool,
+    all_zero: bool,
+    doomed: HashSet<String>,
+) -> View {
+    let draft = state.draft.borrow().clone();
+    let auto = draft.b("auto");
+
+    // Checkbox `#bk-auto-cb` (checked = `!!draft.auto`).
+    let mut cb = el("input").attr("type", "checkbox").attr("id", "bk-auto-cb");
+    if auto {
+        cb = cb.attr("checked", "checked");
+    }
+    let cb = cb
+        .on("change", {
+            let st = state.clone();
+            move |ev: &lumivy::Event| {
+                draft_set(&st, "auto", json!(ev.checked().unwrap_or(false)));
+                st.repaint_focus(Some("bk-auto-cb"));
+            }
+        })
+        .build();
+
+    // `num(key, id, label, max)`: Zahlenfeld mit Hülle `span.kf`.
+    let num = |key: &'static str, id: &'static str, label: &'static str, max: i64| -> View {
+        let st = state.clone();
+        let value = draft_num_text(&draft, key);
+        let input = view! {
+            <input class="input num-in" type="number" id={id} min="0"
+                max={max.to_string()} step="1" inputmode="numeric" value={value}
+                on:input={move |v: String| {
+                    // Math.max(0, Math.min(max, Math.floor(Number(v) || 0)))
+                    let n = v.trim().parse::<f64>().unwrap_or(0.0);
+                    let n = if n.is_nan() { 0.0 } else { n };
+                    let n = n.floor().clamp(0.0, max as f64) as i64;
+                    draft_set(&st, key, json!(n));
+                    st.repaint_focus(Some(id));
+                    caret_to_end(id);
+                }} />
+        };
+        view! {
+            <span class="kf">
+                <label for={id} class="sr">{label}</label>
+                {input}
+            </span>
+        }
+    };
+
+    let local_start = fmt_time(1767225600.0); // Date.UTC(2026,0,1,0,0)
+    let auto_row = view! {
+        <div class="field row">
+            {cb}
+            <label for="bk-auto-cb">"Täglich automatisch sichern"</label>
+            <span class="dim small">{format!("(kurz nach 0 Uhr UTC, hier {local_start})")}</span>
+        </div>
+    };
+
+    let mut keep = el("fieldset").class("keep");
+    if !auto {
+        keep = keep.attr("disabled", "disabled");
+    }
+    let keep = keep
+        .child(view! { <legend>"Behalten"</legend> })
+        .child(view! {
+            <span class="kl">
+                "die neuesten"
+                {num("keepDaily", "bk-d", "Tage behalten", 365)}
+                "Tage"
+            </span>
+        })
+        .child(view! { <span class="sep" aria-hidden="true">"·"</span> })
+        .child(view! {
+            <span class="kl">
+                "je Woche die neueste für"
+                {num("keepWeekly", "bk-w", "Wochen behalten", 260)}
+                "Wochen"
+            </span>
+        })
+        .child(view! { <span class="sep" aria-hidden="true">"·"</span> })
+        .child(view! {
+            <span class="kl">
+                "je Monat die neueste für"
+                {num("keepMonthly", "bk-m", "Monate behalten", 120)}
+                "Monate"
+            </span>
+        })
+        .build();
+
+    // Vorschau (JS 5187-5192).
+    let preview = if auto && all_zero {
+        view! { <p class="form-error">"Mindestens eine automatische Sicherung aufbewahren."</p> }
+    } else if !auto {
+        let msg = if !autos.is_empty() {
+            format!(
+                "Automatik aus: Die {} liegen.",
+                plural(
+                    autos.len() as f64,
+                    "vorhandene automatische Sicherung bleibt",
+                    "vorhandenen automatischen Sicherungen bleiben"
+                )
+            )
+        } else {
+            "Automatik aus.".to_string()
+        };
+        view! { <p class="preview">{msg}</p> }
+    } else if !doomed.is_empty() {
+        let names: Vec<String> = autos
+            .iter()
+            .filter(|b| doomed.contains(&b.s("name")))
+            .map(|b| fmt_date_utc_short(b.f("created")))
+            .collect();
+        let listed = names.iter().take(6).cloned().collect::<Vec<_>>().join(", ");
+        let tail = if names.len() > 6 { " …" } else { "" };
+        let msg = format!(
+            "Bleiben {} von {}. Beim Speichern {}: {}{}",
+            fmt_num(autos.len() as f64 - doomed.len() as f64),
+            fmt_num(autos.len() as f64),
+            if doomed.len() == 1 {
+                "wird 1 gelöscht".to_string()
+            } else {
+                format!("werden {} gelöscht", fmt_num(doomed.len() as f64))
+            },
+            listed,
+            tail
+        );
+        view! { <p class="preview danger-text">{msg}</p> }
+    } else {
+        let msg = if !autos.is_empty() {
+            format!(
+                "Bleiben {} von {}. Nichts wird gelöscht.",
+                fmt_num(autos.len() as f64),
+                fmt_num(autos.len() as f64)
+            )
+        } else {
+            "Nichts wird gelöscht.".to_string()
+        };
+        view! { <p class="preview">{msg}</p> }
+    };
+
+    // Vorausschau auf die nächste automatische Sicherung (JS 5194-5203).
+    let ahead: Option<View> = if auto && !all_zero {
+        let next = state.data.borrow().f("nextAuto");
+        if next.is_nan() {
+            None
+        } else {
+            let day = (next / 86400.0).floor();
+            let present = autos
+                .iter()
+                .any(|b| (b.f("created") / 86400.0).floor() == day);
+            if present {
+                None
+            } else {
+                let mut future = Vec::with_capacity(autos.len() + 1);
+                future.push(json!({ "name": "__next", "created": (day * 86400.0) as i64 }));
+                future.extend(autos.iter().cloned());
+                let k = retention::retention_keep(&future, &draft);
+                let gone: Vec<String> = autos
+                    .iter()
+                    .filter(|b| {
+                        let name = b.s("name");
+                        !doomed.contains(&name) && !k.contains_key(&name)
+                    })
+                    .map(|b| fmt_date_utc(b.f("created")))
+                    .collect();
+                if gone.is_empty() {
+                    None
+                } else {
+                    Some(view! {
+                        <p class="dim small">{format!(
+                            "Nach der nächsten automatischen Sicherung entfällt: {}",
+                            gone.join(", ")
+                        )}</p>
+                    })
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    // Knöpfe.
+    let save_btn = Btn::new("Speichern");
+    save_btn.set_disabled(!changed || (auto && all_zero));
+    let save_view = save_btn.view_opts(
+        Kind::Filled,
+        BtnOpts {
+            small: true,
+            ..Default::default()
+        },
+        {
+            let st = state.clone();
+            let b = save_btn.clone();
+            let autos_c = autos.clone();
+            let doomed_c = doomed.clone();
+            move || {
+                spawn(save_settings(
+                    st.clone(),
+                    b.clone(),
+                    autos_c.clone(),
+                    doomed_c.clone(),
+                ));
+            }
+        },
+    );
+    let reset_view = if changed {
+        let st = state.clone();
+        let settings_c = settings.clone();
+        Some(
+            Btn::new("Verwerfen").view_opts(
+                Kind::Text,
+                BtnOpts {
+                    small: true,
+                    ..Default::default()
+                },
+                move || {
+                    *st.draft.borrow_mut() = settings_c.clone();
+                    st.repaint_focus(Some("bk-auto-cb"));
+                },
+            ),
+        )
+    } else {
+        None
+    };
+
+    view! {
+        <div class="card-body bk-settings" id="bk-settings">
+            {auto_row}
+            {keep}
+            <div aria-live="polite">
+                {preview}
+                {ahead}
+            </div>
+            <div class="toolbar">
+                {save_view}
+                {reset_view}
+            </div>
+        </div>
+    }
+}
+
+/// Einstellungen speichern (JS `saveSettings`): Rückfrage bei `doomed`,
+/// PUT `backups/settings`, Toast, Liste neu laden, Fokus auf `bk-auto-cb`.
+pub async fn save_settings(
+    state: Rc<ListState>,
+    btn: Btn,
+    autos: Vec<Value>,
+    doomed: HashSet<String>,
+) {
+    let settings = state.settings();
+    let draft = state.draft.borrow().clone();
+    let old_auto = settings.b("auto");
+
+    if !doomed.is_empty() {
+        let all = doomed.len() == autos.len();
+        let dates: Vec<String> = autos
+            .iter()
+            .filter(|b| doomed.contains(&b.s("name")))
+            .map(|b| fmt_date_utc(b.f("created")))
+            .collect();
+        let head = if all {
+            format!(
+                "Mit dieser Einstellung werden alle {} automatischen Sicherungen sofort gelöscht:",
+                fmt_num(autos.len() as f64)
+            )
+        } else {
+            format!(
+                "Mit der neuen Aufbewahrung {} gelöscht:",
+                if doomed.len() == 1 {
+                    "wird sofort 1 automatische Sicherung".to_string()
+                } else {
+                    format!(
+                        "werden sofort {} automatische Sicherungen",
+                        fmt_num(doomed.len() as f64)
+                    )
+                }
+            )
+        };
+        let mut lis: Vec<View> = dates
+            .iter()
+            .take(10)
+            .map(|d| view! { <li>{d.clone()}</li> })
+            .collect();
+        if dates.len() > 10 {
+            lis.push(view! {
+                <li class="dim">{format!("und {} weitere", dates.len() - 10)}</li>
+            });
+        }
+        let body = fragment(vec![
+            view! { <p>{head}</p> },
+            view! {
+                <ul class="plain-list small">
+                    {lis}
+                </ul>
+            },
+        ]);
+        let ok_label = if all {
+            "Speichern und alle löschen".to_string()
+        } else {
+            format!("Speichern und {} löschen", fmt_num(doomed.len() as f64))
+        };
+        if !confirm_view("Aufbewahrung ändern", body, &ok_label, true).await {
+            return;
+        }
+    }
+
+    let auto = draft.b("auto");
+    let payload = json!({
+        "auto": auto,
+        "keepDaily": draft.f("keepDaily") as i64,
+        "keepWeekly": draft.f("keepWeekly") as i64,
+        "keepMonthly": draft.f("keepMonthly") as i64,
+    });
+
+    btn.busy(Some("Speichere …"), async move {
+        let res = api(
+            "backups/settings",
+            Opts {
+                method: Method::Put,
+                body: Some(payload),
+                ..Default::default()
+            },
+        )
+        .await;
+        // Fehler hat `api` schon als Toast gemeldet; busy gibt den Knopf frei.
+        let Ok(r) = res else { return };
+        let pruned = r.a("pruned").len();
+        let msg = if old_auto && !auto && pruned == 0 {
+            "Automatische Sicherung ausgeschaltet".to_string()
+        } else if pruned > 0 {
+            format!(
+                "Aufbewahrung gespeichert – {} gelöscht",
+                plural(pruned as f64, "Sicherung", "Sicherungen")
+            )
+        } else {
+            "Aufbewahrung gespeichert".to_string()
+        };
+        toast(&msg, ToastKind::Ok);
+        state.reload().await;
+        dom::focus("bk-auto-cb");
+    })
+    .await;
+}

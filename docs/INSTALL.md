@@ -15,7 +15,7 @@ Zeitaufwand: etwa 15 Minuten, wenn Docker und ein Reverse-Proxy schon laufen.
 
 ### Voraussetzungen
 
-- Linux-Server mit Docker (x86_64). Der Server braucht im Betrieb nur etwa 6–50 MiB RAM.
+- Linux-Server mit Docker (x86_64). Der Server braucht im Betrieb nur etwa 6–50 MiB RAM, beim Erstabgleich großer Vaults kurzzeitig etwas mehr (gemessen: rund 60 MiB bei 20 000 Notizen und drei Geräten).
 - Eine (Sub-)Domain, z. B. `tandem.example.com`, mit einem Reverse-Proxy davor, der **HTTPS und WebSockets** kann (Caddy, Nginx, Nginx Proxy Manager, Traefik …).
 
 ### 1.1 Image bauen
@@ -33,7 +33,7 @@ curl -L -o Dockerfile https://raw.githubusercontent.com/Gamecat-HD/obsidian-tand
 docker build -t tandem-server:latest .
 ```
 
-**Variante B: aus dem Quellcode im Container bauen** (keine lokale Rust-Toolchain nötig, braucht beim Bauen aber 1–2 GB RAM)
+**Variante B: aus dem Quellcode im Container bauen** (keine lokale Rust-Toolchain nötig; baut auch die Admin-Oberfläche als WASM, braucht beim Bauen 1–2 GB RAM und dauert einige Minuten länger)
 
 ```bash
 git clone https://github.com/Gamecat-HD/obsidian-tandem.git
@@ -45,7 +45,7 @@ Das Image ist `FROM scratch` (≈ 11 MiB): keine Shell, unprivilegierter Nutzer 
 
 ### 1.2 Container starten
 
-[`deploy/docker-compose.yml`](../deploy/docker-compose.yml) ist die Vorlage. Sie ist schreibgeschützt, ohne Capabilities und hat ein Speicherlimit von 128 MiB:
+[`deploy/docker-compose.yml`](../deploy/docker-compose.yml) ist die Vorlage. Sie ist schreibgeschützt, ohne Capabilities und hat ein Speicherlimit (dort großzügige 512 MiB, nach den Messungen genügen die 128 MiB unten):
 
 ```yaml
 services:
@@ -82,6 +82,8 @@ Liegt dein Reverse-Proxy selbst in Docker, hänge den Container in dessen Netzwe
 | `TANDEM_LISTEN` | `0.0.0.0:8080` | Adresse im Container |
 | `TANDEM_PUBLIC_URL` | – | öffentliche Adresse, nur für die Einrichtungslinks der Admin-Oberfläche |
 | `TANDEM_ADMIN` | an | `off` schaltet `/admin/` komplett ab |
+| `TANDEM_TRUSTED_PROXIES` | – (keiner) | Proxys, deren Angabe zur Client-IP der Server glaubt: IPs/CIDRs, `private` (Loopback, 10/8, 172.16/12, 192.168/16, fc00::/7, Link-Local), `cloudflare` (veröffentlichte Cloudflare-Bereiche), getrennt durch Komma. Leer: es zählt die Adresse der Verbindung. Siehe 1.3 |
+| `TANDEM_CLIENT_IP_HEADER` | `x-forwarded-for` | Header mit der Client-IP von vertrauten Proxys: `x-forwarded-for` (von rechts gelesen), `x-real-ip` oder `cf-connecting-ip` |
 | `RUST_LOG` | `tandem_server=info` | Log-Detailgrad |
 
 ### 1.3 Reverse-Proxy mit HTTPS
@@ -119,7 +121,15 @@ server {
 
 **Cloudflare (Proxy an)** funktioniert, auch mit WebSockets. Client und Server pingen alle 25–30 s, damit Cloudflare ruhende Verbindungen nicht nach 100 s trennt. SSL-Modus „Full (strict)“.
 
-> **Sicherheit:** Der Server wertet `CF-Connecting-IP` / `X-Real-IP` für die Bremsen bei Fehlversuchen aus. Wenn Cloudflare davor sitzt, sollte der Ursprungsserver auf Port 80/443 **nur Cloudflare-Adressen** annehmen (Firewall). Sonst kann man Cloudflare umgehen und diese Header fälschen.
+> **Client-IP hinter dem Proxy (`TANDEM_TRUSTED_PROXIES`):** Die IP jeder Anfrage dient der Bremse bei Fehlversuchen (Admin-Anmeldung, Einladungscodes) und steht im Audit-Log. Ohne Einstellung zählt die Adresse der TCP-Verbindung, Header wie `X-Forwarded-For` werden ignoriert. **Hinter einem Proxy** ist das die Adresse des Proxys: Dann teilen sich alle Nutzer eine IP, und 10 Fehlversuche von irgendwem bremsen die Admin-Anmeldung für alle. Der Server warnt beim ersten solchen Aufruf im Log („TANDEM_TRUSTED_PROXIES ist nicht gesetzt“). Deshalb den Proxy eintragen:
+>
+> | Aufbau | Einstellung |
+> |---|---|
+> | Nginx/Caddy/NPM auf demselben Host oder im Docker-Netz | `TANDEM_TRUSTED_PROXIES=private` |
+> | Cloudflare → Nginx Proxy Manager (Docker) → Tandem | `TANDEM_TRUSTED_PROXIES=private,cloudflare` |
+> | Nginx nur mit `X-Real-IP` (Beispiel oben) | `TANDEM_TRUSTED_PROXIES=127.0.0.1` und `TANDEM_CLIENT_IP_HEADER=x-real-ip` |
+>
+> Der Server glaubt dem Header nur, wenn die Verbindung von einem eingetragenen Proxy kommt. `X-Forwarded-For` wird von rechts gelesen: Vertraute Proxys werden übersprungen, die erste fremde Adresse ist der Client. Was ein Client selbst links hineinschreibt, zählt nicht. Bei `cloudflare` gilt das auch, wenn jemand Cloudflare umgeht und den Proxy direkt anspricht. `cf-connecting-ip` als Header nur verwenden, wenn der Proxy ausschließlich von Cloudflare erreichbar ist (Firewall), denn NPM reicht einen gefälschten `CF-Connecting-IP` unverändert durch. Mit `private` vertraut der Server allen Containern im Docker-Netz. Wer dort eigene Dienste betreibt, trägt besser nur die Adresse bzw. das Subnetz des Proxys ein. Eine falsche Angabe (Tippfehler) verhindert den Start.
 
 Prüfen: `curl https://tandem.example.com/health` → `ok`
 

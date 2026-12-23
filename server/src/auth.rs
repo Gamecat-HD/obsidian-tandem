@@ -118,6 +118,12 @@ pub fn verify_totp(secret: &str, code: &str, last: i64, now: i64) -> Option<i64>
     hit
 }
 
+/// Aktueller Code zu einem Geheimnis (nur für Tests).
+#[cfg(test)]
+pub fn totp_code(secret: &str, t: i64) -> String {
+    format!("{:06}", hotp(&base32_decode(secret).unwrap_or_default(), (t / STEP) as u64))
+}
+
 pub fn otpauth_uri(secret: &str, user: &str, issuer: &str) -> String {
     let enc = |s: &str| -> String {
         s.bytes()

@@ -17,6 +17,7 @@ import { yRemoteSelections, yRemoteSelectionsTheme, ySyncAnnotation, ySyncFacet,
 import type * as Y from "yjs";
 import type { Awareness } from "y-protocols/awareness";
 import { minimalReplace, textChanges } from "../disk/diff";
+import { frameAwareness } from "./frameAwareness";
 import { forObsidianTables, hiddenCarets, hiddenCaretsTheme, tableCursorSync } from "./tables";
 
 export const collabCompartment = new Compartment();
@@ -105,7 +106,7 @@ export function bindEditor(view: EditorView, path: string, ytext: Y.Text, awaren
 	if (cur !== target) {
 		view.dispatch({ changes: textChanges(cur, target), annotations: [Transaction.addToHistory.of(false)] });
 	}
-	const conf = new YSyncConfig(ytext, awareness);
+	const conf = new YSyncConfig(ytext, frameAwareness(awareness, () => view.dom.ownerDocument.defaultView ?? window));
 	view.dispatch({
 		effects: collabCompartment.reconfigure([
 			ySyncFacet.of(conf),

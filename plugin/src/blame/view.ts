@@ -24,7 +24,8 @@ export interface BlameContext {
 }
 
 class LineInfo extends RangeValue {
-	private cachedTip: { you: string | undefined; text: string } | null = null;
+	/** Enthält eine relative Zeit („vor 2 Min.“), gilt daher nur für die laufende Minute. */
+	private cachedTip: { you: string | undefined; minute: number; text: string } | null = null;
 	constructor(
 		readonly b: LineBlame,
 		/** Kennung des Blocks (gleiche Person + gleiche Änderung) */
@@ -32,9 +33,10 @@ class LineInfo extends RangeValue {
 	) {
 		super();
 	}
-	tip(you: string | undefined) {
-		if (!this.cachedTip || this.cachedTip.you !== you) {
-			this.cachedTip = { you, text: describe(this.b.who, this.b.others, this.b.unknown, you) };
+	tip(you: string | undefined, now: number) {
+		const minute = Math.floor(now / 60_000);
+		if (this.cachedTip?.you !== you || this.cachedTip?.minute !== minute) {
+			this.cachedTip = { you, minute, text: describe(this.b.who, this.b.others, this.b.unknown, you) };
 		}
 		return this.cachedTip.text;
 	}
@@ -92,17 +94,22 @@ function controller(ctx: BlameContext) {
 					this.lookup = null;
 					this.schedule();
 				};
-				// Cursor-Bewegungen anderer ändern keine Personendaten – nur bei neuem/gegangenem Peer neu auflösen.
-				const onAwareness = ({ added, removed }: { added: number[]; removed: number[] }) => {
-					if (added.length || removed.length) onMeta();
-				};
 				conf.ytext.observe(onText);
 				const offMeta = AuthorLookup.watch(doc, onMeta);
-				conf.awareness?.on("change", onAwareness);
+				// Nur wer da ist, zählt für die Zuordnung – nicht jede Cursorbewegung.
+				const who = () => [...(conf.awareness?.getStates() ?? [])].map(([id, st]) => `${id}:${JSON.stringify((st as { user?: Author }).user ?? null)}`).join();
+				let present = who();
+				const onPresence = () => {
+					const now = who();
+					if (now === present) return;
+					present = now;
+					onMeta();
+				};
+				conf.awareness?.on("change", onPresence);
 				this.unhook = () => {
 					conf.ytext.unobserve(onText);
 					offMeta();
-					conf.awareness?.off("change", onAwareness);
+					conf.awareness?.off("change", onPresence);
 				};
 				this.schedule(0);
 			}
@@ -282,7 +289,7 @@ function blameLayer(ctx: BlameContext) {
 						Math.max(4, bottom.bottom - top.top),
 						b.who.author?.color ?? null,
 						labelFor(b, mode, you, now),
-						cur.info.tip(you),
+						cur.info.tip(you, now),
 						Math.max(0, Math.min(180, margin - 24)),
 						Math.round(labelTop),
 					),

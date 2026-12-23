@@ -53,7 +53,7 @@ Ink Blocks (aus den E2E-Tests m06/m07): Ein fremder Strich ist schon **während 
 
 Bei 100 Clients verteilt der Server jede Bearbeitung an 99 andere, also rund 22 000 Nachrichten pro Sekunde. Der Lasttest-Client (ein einzelner Node-Prozess) war dabei der Engpass, nicht der Server.
 
-Notizen, die niemand geöffnet hat, entlädt der Server nach 30 s aus dem RAM. Im Speicher liegt also nur, was gerade bearbeitet wird.
+Notizen, die niemand geöffnet hat, entlädt der Server nach 30 s aus dem RAM, und früher, sobald sie zusammen mehr als etwa 32 MiB belegen. Im Speicher liegt also nur, was gerade bearbeitet wird.
 
 ## Produktion
 
@@ -123,6 +123,198 @@ Was geändert wurde:
   den Hintergrund wird sofort gespeichert.
 - **Gelöschte Anhänge**: Verweisprüfung liest jede Notiz einmal pro Durchgang statt einmal je gelöschtem Anhang.
 
+## Optimierungen vom 2026-12-22 (vorher/nachher)
+
+„Vorher“ ist in den vorhandenen Tabellen dieses Abschnitts **0.10.1**. Der Vergleich mit 0.10.2 steht unter
+[Gegenüber 0.10.2](#gegenüber-0102).
+
+Endstand, altes Plugin mit altem Server (0.10.1) gegen neues Plugin mit neuem Server, gleicher Rechner, headless Obsidian,
+`node e2e/bench-plugin.mjs <ms> <szenario>`. Die Werte sind Mediane, der Inhalt aller Notizen wurde nach jedem Lauf
+geprüft und stimmte. „bis ruhig“ heißt: bis das Gerät nichts mehr zu tun hat.
+
+| Messung | Läufe | vorher | nachher |
+|---|---|---|---|
+| 40 ms je Richtung: Erstabgleich 2000 Notizen (ms) | 2 | 11.399 | **4.548** |
+| 40 ms je Richtung: Neustart danach bis ruhig (ms) | 2 | 15.740 | **288** |
+| 40 ms je Richtung: Ordner mit 1000 Dateien löschen (ms) | 2 | 9.689 | **887** |
+| 40 ms je Richtung: 100 offline geänderte Notizen, bis hochgeladen (ms) | 2 | 1.562 | **967** |
+| 40 ms je Richtung: E2EE 1000 Notizen hochladen (ms) | 2 | 7.614 | **2.624** |
+| 40 ms je Richtung: E2EE 1000 Notizen Erstabgleich (ms) | 2 | 4.435 | **2.560** |
+| 0 ms: Start mit 5000 Notizen, Neustart bis ruhig (ms) | 3 | 383 | **72** |
+| 0 ms: E2EE 1000 Notizen hochladen (ms) | 3 | 2.749 | 2.704 |
+| 0 ms: E2EE 1000 Notizen Erstabgleich (ms) | 3 | 1.982 | 1.811 |
+| 0 ms: Tastendruck in einer 1-MB-Notiz, Median (ms) | 3 | 12,70 | 12,78 |
+| 0 ms: CPU je Taste in einer 1-MB-Notiz, Sender / Empfänger (ms) | 3 | 16,3 / 16,0 | 16,5 / 16,5 |
+
+Tippen ist damit praktisch unverändert (höchstens wenige Prozent, im Bereich der Streuung). Bei einem Zwischenstand
+des Plugins mit altem Server wurden außerdem gemessen (nicht am Endstand wiederholt): Tastendruck bei 1000 Notizen
+3,57 → 3,55 ms (5 Läufe), Ordner mit 1000 Dateien löschen bei 0 ms 12.503 → 813 ms und mit lokalem Papierkorb
+1.237 → 754 ms (je 3 Läufe). Bei 0 ms kam vorher in jedem Lauf ein Teil von 100 offline geänderten Notizen nie an.
+
+Server (musl-Build, 4 Kerne, Median aus 3 Läufen, Lastprogramm `server/examples/bench.rs` ohne Obsidian):
+
+| Messung | vorher | nachher |
+|---|---|---|
+| Tippen in Ruhe, p50 / p99 (ms) | 0,24 / 26,9 | **0,18 / 1,4** |
+| Tippen beim Verdichten, p50 / p99 (ms) | 12,4 / 110 | **0,24 / 24** |
+| Tippen beim Laden großer Docs, p50 / p99 (ms) | 4,7 / 30,8 | **0,22 / 0,8** |
+| Tippen bei Sicherung, p95 (ms) | 46 | **0,32** |
+| Erstabgleich nacheinander (Docs/s) | 387 | **30.500** |
+| Erstabgleich, 8 Clients (Docs/s) | 3.060 | **131.000** |
+| Schreiben, 8 Clients (Updates/s) | 7.950 | **12.530** |
+| E2EE, 8 Clients (Updates/s) | 5.670 | **14.360** |
+| Verteilen an 100 Clients (Nachrichten/s) | 381.000 | **763.000** |
+| Awareness an 50 Clients (Nachrichten/s) | 159.000 | **2.970.000** |
+| Catchup, p50 (ms) | 45 | **15,5** |
+| `/api/file`, p50 (ms) | 19,4 | **0,19** |
+| Admin-Seite übertragen (KB) | 1.853 | **487** |
+| RSS mit 200 Verbindungen (MiB) | 34,4 | **12,5** |
+| Tippen bei Dauer-Abgleich, p50 (ms) | 0,24 | 0,51 (bei ~50-mal mehr Abgleichen/s) |
+| RSS-Spitze Admin-API (MiB) | 22,1 | 27,6 |
+| Sicherungsdauer (ms) | 102 | 107 |
+| Binärdatei (MB) | 10,51 | 11,17 |
+
+Die Servermessungen sagen nichts über die gefühlte Geschwindigkeit in Obsidian: Sie messen Protokoll und Server ohne
+Editor, Rendering und Plugin.
+
+Was geändert wurde:
+- **Server:** `TCP_NODELAY`, gebündelte Frames, geteilte Puffer, Sperre je Raum, eigene Leseverbindungen,
+  WAL-Checkpoint im Hintergrund und eine vorkomprimierte Admin-Oberfläche.
+- **Plugin:** Start ohne Neuabgleich, Abgleiche je nach Antwortzeit 4 bis 128 gleichzeitig (Beginn bei 16, nach
+  gemessener Leitung bis 64), Ordner als
+  Ganzes löschen; Datei beim Öffnen nicht
+  mehr doppelt zusammenführen und Sequenznummer erst nach dem Verarbeiten speichern; IndexedDB-Zugriffe bündeln;
+  offline geänderte Notizen gehen beim Verbinden wieder hoch (Abo erst mit geladenem Stand), Docs seltener speichern
+  und Nachreichen parallel; Zusammenführen zeilenweise statt zeichenweise
+  (kein doppelter, verschachtelter Text mehr, sehr verschiedene Fassungen blockieren nicht mehr);
+  gelöscht und am selben Pfad neu angelegt übernimmt nicht den alten Inhalt; fremde Cursor höchstens einmal je Bild
+  zeichnen, Blame nicht bei jeder Cursorbewegung neu, Rahmen um Formeln folgt der Größe.
+- **Vollabgleich und Speicher am Server:** Nach dem Umstieg vergleicht jedes Gerät einmal im Hintergrund alle Notizen
+  mit dem Server, in beide Richtungen, gedrosselt und nach einem Abbruch fortsetzbar. Die Portionen sind auf 64 Notizen
+  begrenzt, damit der Server nicht zu viele Docs gleichzeitig im Speicher hält. Lokale Änderungen desselben Moments
+  gehen als ein Paket an den Server; beim Beenden wird alles gemeinsam gespeichert.
+
+### Gegenüber 0.10.2
+
+Die Tabellen oben vergleichen 0.10.1 mit 0.11.0. Hier steht der Vergleich mit dem letzten Release 0.10.2. Gleicher
+Rechner, headless Obsidian, Mediane aus 3 Läufen je Build, abwechselnd gemessen. Zeilen mit * stammen von einem
+Zwischenstand vor der letzten Beschleunigung des Erstabgleichs (2 bis 3 Läufe). Der Inhalt aller Notizen stimmte
+nach jedem Lauf. „bis ruhig“ heißt: bis das Gerät nichts mehr zu tun hat.
+
+Plugin:
+
+| Messung | 0.10.2 | 0.11.0 |
+|---|---|---|
+| 0 ms: Import 5000 Notizen (ms) | 7.156 | 7.559 |
+| 0 ms: Start mit 5000 Notizen, Neustart bis ruhig (ms) | 116 | **74** |
+| Ordner mit 1000 Dateien umbenennen, kurz danach löschen* | blieben beim anderen Gerät liegen (3 von 3 Läufen) | **nach etwa 1 s weg** |
+| 0 ms: 1000 Notizen anlegen und hochladen* (ms) | 3.354 | 3.638 |
+| 40 ms je Richtung: 1000 Notizen anlegen und hochladen (ms) | 3.246 | 3.434 |
+| 0 ms: Erstabgleich 1026 Dateien* (ms) | 1.834 | 1.909 |
+| 40 ms je Richtung: Erstabgleich 1026 Dateien (ms) | 2.220 | **2.027** |
+| 40 ms je Richtung: Erstabgleich 2000 Notizen (ms) | 4.341 | **4.107** |
+| 40 ms je Richtung: Neustart direkt nach dem Erstabgleich 2000 Notizen (ms) | 4.555 | **290** |
+| 40 ms je Richtung: E2EE 1000 Notizen hochladen (ms) | 2.837 | 2.751 |
+| 40 ms je Richtung: E2EE 1000 Notizen Erstabgleich (ms) | 2.333 | 2.319 |
+| 40 ms je Richtung: 100 offline geänderte Notizen, bis hochgeladen (ms) | 952 | **862** |
+
+Tippen, einzelne neue Notiz und Anhänge sind praktisch gleich schnell: bei 40 ms je Richtung Tastendruck 84,5 → 85,6 ms,
+neue Notiz 165,6 → 166,3 ms, Anhang 5 MiB 418 → 420 ms. Viele Notizen auf einmal anlegen oder importieren dauert rund
+6 % länger, weil neue Notizen zusätzlich gegen doppelte und verlorene Inhalte abgesichert sind. Der Erstabgleich ist 5 bis
+9 % schneller; deutlich schneller ist der Neustart direkt danach.
+
+Server (musl-Build, 4 Kerne, Median aus 3 Läufen, Lastprogramm `server/examples/bench.rs` ohne Obsidian):
+
+| Messung | vorher | nachher |
+|---|---|---|
+| Tippen in Ruhe, p50 / p99 (ms) | 0,24 / 26,9 | **0,18 / 1,4** |
+| Tippen beim Verdichten, p50 / p99 (ms) | 12,4 / 110 | **0,24 / 24** |
+| Tippen beim Laden großer Docs, p50 / p99 (ms) | 4,7 / 30,8 | **0,22 / 0,8** |
+| Tippen bei Sicherung, p95 (ms) | 46 | **0,32** |
+| Erstabgleich nacheinander (Docs/s) | 387 | **30.500** |
+| Erstabgleich, 8 Clients (Docs/s) | 3.060 | **131.000** |
+| Schreiben, 8 Clients (Updates/s) | 7.950 | **12.530** |
+| E2EE, 8 Clients (Updates/s) | 5.670 | **14.360** |
+| Verteilen an 100 Clients (Nachrichten/s) | 381.000 | **763.000** |
+| Awareness an 50 Clients (Nachrichten/s) | 159.000 | **2.970.000** |
+| Catchup, p50 (ms) | 45 | **15,5** |
+| `/api/file`, p50 (ms) | 19,4 | **0,19** |
+| Admin-Seite übertragen (KB) | 1.853 | **487** |
+| RSS mit 200 Verbindungen (MiB) | 34,4 | **12,5** |
+| Tippen bei Dauer-Abgleich, p50 (ms) | 0,24 | 0,51 (bei ~50-mal mehr Abgleichen/s) |
+| RSS-Spitze Admin-API (MiB) | 22,1 | 27,6 |
+| Sicherungsdauer (ms) | 102 | 107 |
+| Binärdatei (MB) | 10,51 | 11,17 |
+
+Die Servermessungen sagen nichts über die gefühlte Geschwindigkeit in Obsidian: Sie messen Protokoll und Server ohne
+Editor, Rendering und Plugin.
+
+Was geändert wurde:
+- **Server:** `TCP_NODELAY`, gebündelte Frames, geteilte Puffer, Sperre je Raum, eigene Leseverbindungen,
+  WAL-Checkpoint im Hintergrund und eine vorkomprimierte Admin-Oberfläche.
+- **Plugin:** Start ohne Neuabgleich, Abgleiche je nach Antwortzeit 4 bis 128 gleichzeitig (Beginn bei 16, nach
+  gemessener Leitung bis 64), Ordner als
+  Ganzes löschen; Datei beim Öffnen nicht
+  mehr doppelt zusammenführen und Sequenznummer erst nach dem Verarbeiten speichern; IndexedDB-Zugriffe bündeln;
+  offline geänderte Notizen gehen beim Verbinden wieder hoch (Abo erst mit geladenem Stand), Docs seltener speichern
+  und Nachreichen parallel; Zusammenführen zeilenweise statt zeichenweise
+  (kein doppelter, verschachtelter Text mehr, sehr verschiedene Fassungen blockieren nicht mehr);
+  gelöscht und am selben Pfad neu angelegt übernimmt nicht den alten Inhalt; fremde Cursor höchstens einmal je Bild
+  zeichnen, Blame nicht bei jeder Cursorbewegung neu, Rahmen um Formeln folgt der Größe.
+- **Vollabgleich und Speicher am Server:** Nach dem Umstieg vergleicht jedes Gerät einmal im Hintergrund alle Notizen
+  mit dem Server, in beide Richtungen, gedrosselt und nach einem Abbruch fortsetzbar. Die Portionen sind auf 64 Notizen
+  begrenzt, damit der Server nicht zu viele Docs gleichzeitig im Speicher hält. Lokale Änderungen desselben Moments
+  gehen als ein Paket an den Server; beim Beenden wird alles gemeinsam gespeichert.
+
+### Gegenüber 0.10.2
+
+Die Tabellen oben vergleichen 0.10.1 mit 0.11.0. Hier steht der Vergleich mit dem letzten Release 0.10.2. Gleicher
+Rechner, headless Obsidian, Mediane aus 3 Läufen je Build, abwechselnd gemessen. Zeilen mit * stammen von einem
+Zwischenstand vor der letzten Beschleunigung des Erstabgleichs (2 bis 3 Läufe). Der Inhalt aller Notizen stimmte
+nach jedem Lauf. „bis ruhig“ heißt: bis das Gerät nichts mehr zu tun hat.
+
+Plugin:
+
+| Messung | 0.10.2 | 0.11.0 |
+|---|---|---|
+| 0 ms: Import 5000 Notizen (ms) | 7.156 | 7.559 |
+| 0 ms: Start mit 5000 Notizen, Neustart bis ruhig (ms) | 116 | **74** |
+| Ordner mit 1000 Dateien umbenennen, kurz danach löschen* | blieben beim anderen Gerät liegen (3 von 3 Läufen) | **nach etwa 1 s weg** |
+| 0 ms: 1000 Notizen anlegen und hochladen* (ms) | 3.354 | 3.638 |
+| 40 ms je Richtung: 1000 Notizen anlegen und hochladen (ms) | 3.246 | 3.434 |
+| 0 ms: Erstabgleich 1026 Dateien* (ms) | 1.834 | 1.909 |
+| 40 ms je Richtung: Erstabgleich 1026 Dateien (ms) | 2.220 | **2.027** |
+| 40 ms je Richtung: Erstabgleich 2000 Notizen (ms) | 4.341 | **4.107** |
+| 40 ms je Richtung: Neustart direkt nach dem Erstabgleich 2000 Notizen (ms) | 4.555 | **290** |
+| 40 ms je Richtung: E2EE 1000 Notizen hochladen (ms) | 2.837 | 2.751 |
+| 40 ms je Richtung: E2EE 1000 Notizen Erstabgleich (ms) | 2.333 | 2.319 |
+| 40 ms je Richtung: 100 offline geänderte Notizen, bis hochgeladen (ms) | 952 | **862** |
+
+Tippen, einzelne neue Notiz und Anhänge sind praktisch gleich schnell (im Bereich der Streuung): 0 ms Tastendruck
+4,1 → 4,1 ms, neue Notiz 4,2 → 4,3 ms, Anhang 5 MiB 105 → 98 ms; bei 40 ms je Richtung 84,4 → 84,2 ms,
+165,5 → 165,9 ms und 425 → 431 ms. Der Erstabgleich braucht damit etwa gleich lang wie in 0.10.2; deutlich schneller
+ist der Neustart direkt danach, und viel schneller verschwindet ein umbenannter und kurz danach gelöschter Ordner.
+
+Server (musl-Build, 4 Kerne, Median aus 3 Läufen, `server/examples/bench.rs` ohne Obsidian; nebenher liefen andere Tests):
+
+| Messung | 0.10.2 | 0.11.0 |
+|---|---|---|
+| Tippen in Ruhe, p50 / p99 (ms) | 0,22 / 25,4 | **0,17 / 8,8** |
+| Tippen beim Verdichten, p50 / p99 (ms) | 16,7 / 84 | **0,22 / 24** |
+| Tippen beim Laden großer Docs, p50 / p99 (ms) | 5,0 / 35,7 | **0,19 / 3,1** |
+| Tippen bei Sicherung, p50 / p95 (ms) | 2,1 / 49,2 | **0,16 / 0,59** |
+| Erstabgleich nacheinander (Docs/s) | 387 | **29.829** |
+| Erstabgleich, 8 Clients (Docs/s) | 3.055 | **133.127** |
+| Schreiben, 8 Clients (Updates/s) | 8.033 | **12.200** |
+| Verteilen an 100 Clients (Zustellungen/s) | 431.798 | **796.613** |
+| Awareness an 50 Clients (Zustellungen/s) | 163.186 | **3.288.083** |
+| RSS mit 200 Verbindungen (MiB) | 36,3 | **13,0** |
+| Sicherungsdauer, p50 (ms) | 104,5 | 109,4 |
+
+Speicherspitze, wenn Geräte 20.000 Notizen (je 6,4 KB) durchgehen, vor und nach der Speichergrenze (Median aus 5 Läufen):
+ein Gerät 752 → **44 MiB** (0.10.2: 751, ein Lauf), drei Geräte gleichzeitig 753 → **62 MiB**. Mit drei Geräten sinkt dabei der Durchsatz
+(16.381 → 9.553 Docs/s), weil der Server Docs öfter neu lädt.
+
 ## Selbst messen
 
 ```bash
@@ -133,6 +325,13 @@ NOTES=4000 KEYS=10 node e2e/bench.mjs 0   # großer Vault
 TANDEM_PLUGIN_DIR=/pfad/zu/altem/build node e2e/bench.mjs 0   # Vergleich mit einem anderen Plugin-Build
 node protocol/loadtest.mjs 20 50 30      # Clients, Notizen, Sekunden
 node protocol/loadtest.mjs 100 200 30
+node e2e/bench-plugin.mjs 0 alle         # Start, Ordner, offline, E2EE usw. (NOTES=5000, KEYS=60)
+TRASH=local node e2e/bench-plugin.mjs 0 folder        # Papierkorb wie eine normale lokale Installation
+TANDEM_PLUGIN_DIR=/pfad/zu/altem/build node e2e/bench-plugin.mjs 40 fresh,offline
+OUT=e2e-out/lauf.json node e2e/bench-plugin.mjs 0 warm
+cd server
+cargo build --release && cargo build --release --example bench
+taskset -c 4-7,12-15 target/release/examples/bench --a /pfad/alt --b /pfad/neu --runs 3 --pin 0-3
 ```
 
 `e2e/bench.mjs` braucht Obsidian unter `/usr/lib/obsidian/app.asar` und `electron43` (wie alle E2E-Tests). Die Ergebnisse landen zusätzlich als JSON in `e2e-out/bench-<ms>ms.json`.

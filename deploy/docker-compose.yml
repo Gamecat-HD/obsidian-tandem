@@ -12,6 +12,9 @@ services:
     environment:
       # Für Links aus `tandem-server admin setup <kennung>` (Admin-Oberfläche unter /admin/)
       TANDEM_PUBLIC_URL: ${TANDEM_PUBLIC_URL:-https://tandem.example.com}
+      # Client-IP aus X-Forwarded-For nur von diesen Proxys glauben (Cloudflare → Nginx Proxy Manager im Docker-Netz).
+      # Ohne Eintrag zählen alle Anfragen unter der Adresse des Proxys. Siehe docs/INSTALL.md.
+      TANDEM_TRUSTED_PROXIES: ${TANDEM_TRUSTED_PROXIES:-private,cloudflare}
       # TANDEM_ADMIN: "off"   # Admin-Oberfläche komplett abschalten
     volumes:
       - tandem-data:/data

@@ -2,6 +2,8 @@
 # Statisch gelinkter tandem-server (musl) ohne musl-gcc: SQLite wird mit dem System-gcc übersetzt,
 # gelinkt wird mit rust-lld gegen Rusts mitgeliefertes musl. Ergebnis läuft in einem leeren Image (FROM scratch).
 set -euo pipefail
+# Admin-Oberfläche (Rust/WASM) vor dem Server bauen; build.sh meldet fehlendes wasm-bindgen selbst.
+"$(dirname "$0")/admin-ui/build.sh"
 cd "$(dirname "$0")"
 rustup target add x86_64-unknown-linux-musl >/dev/null
 export CC_x86_64_unknown_linux_musl=gcc

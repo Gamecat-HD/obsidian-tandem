@@ -16,6 +16,7 @@ cp deploy/local.env.example deploy/local.env     # steht in .gitignore
 | `PORTAINER_TOKEN_FILE` | Datei mit dem API-Key (Standard `~/.config/portainer/token`) |
 | `TANDEM_PUBLIC_URL` | öffentliche Adresse, z. B. `https://tandem.example.com` |
 | `TANDEM_ADMIN_USER` | Standard-Kennung für `admin-setup.sh` |
+| `TANDEM_TRUSTED_PROXIES` | vertraute Proxys für die Client-IP, z. B. `private,cloudflare` (Cloudflare → NPM). `redeploy.sh` setzt den Wert im Container; fehlt er, bleibt der bisherige Wert des Containers |
 
 Server-Adressen, IDs und Tokens gehören nur in `local.env`, nie ins Repo.
 
@@ -23,9 +24,15 @@ Server-Adressen, IDs und Tokens gehören nur in `local.env`, nie ins Repo.
 
 1. baut den statischen Binary (`server/build-static.sh`, auf dem Server wird nichts kompiliert),
 2. baut daraus per Docker-API das Image `tandem-server:<version>` und `:latest` (`Dockerfile.prebuilt`),
-3. tauscht den Container `tandem` mit identischer Konfiguration aus (`inspect` → neu anlegen).
+3. legt den neuen Container mit identischer Konfiguration als `tandem-neu` an (`inspect` → `create`), der alte läuft dabei weiter,
+4. stoppt den alten und benennt ihn in `tandem-alt` um, benennt den neuen in `tandem` um und startet ihn,
+5. löscht `tandem-alt` erst, wenn der neue „healthy“ ist (bis 60 s).
 
-Wird der neue Container nicht innerhalb von 60 s „healthy“, kommt automatisch der alte zurück. Eine `flock`-Sperre verhindert gleichzeitige Deploys.
+Geht ab Schritt 4 etwas schief (Fehler der API, Strg+C, Verbindungsabbruch, neuer Container nicht „healthy“), kommt automatisch der alte zurück; bei Verbindungsfehlern mit Wiederholungen. Am Ende steht, welcher Container läuft. Bleibt die API weg, nennt das Skript die Handgriffe für Portainer.
+
+Liegt schon ein `tandem-alt` oder `tandem-neu` herum oder fehlt `tandem`, bricht das Skript ab, bevor es etwas baut oder anhält. Eine `flock`-Sperre verhindert gleichzeitige Deploys.
+
+Test mit nachgebildeter Docker-API (spricht keinen echten Server an): `node --test deploy/redeploy.test.mjs`
 
 ## Admin-Zugang: `deploy/admin-setup.sh [kennung]`
 

@@ -1,8 +1,9 @@
 //! Admin: Sicherungen (Liste, anlegen, löschen, herunterladen, Aufbewahrung), Sicherung durchsuchen und
 //! mit dem aktuellen Stand vergleichen, Dateien/ganze Vaults daraus wiederherstellen, Vault als tar exportieren.
 
-use super::{E, R, audit, bad, check_space, ctx, index_name, not_found, read_index};
+use super::{E, R, audit, bad, check_space, ctx, ctx_fresh, index_name, not_found, read_index};
 use crate::backup::{self, Settings};
+use crate::hub::heavy;
 use crate::server::App;
 use crate::vault::{self, Entry};
 use axum::Json;
@@ -36,14 +37,7 @@ fn valid_hash(h: &str) -> bool {
 pub async fn list(State(app): State<App>, h: HeaderMap) -> R {
     ctx(&app, &h)?;
     let d = dir(&app);
-    let (settings, blobs, db_bytes) = {
-        let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-        (Settings::load(&st), st.blob_totals(), st.db_bytes())
-    };
-    let list = {
-        let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-        backup::list_labeled(&st, &d)
-    };
+    let (settings, blobs, db_bytes, list) = app.hub.read(|st| (Settings::load(st), st.blob_totals(), st.db_bytes(), backup::list_labeled(st, &d)));
     let today = crate::db::now().div_euclid(86400);
     let (y, m, dd) = backup::civil_from_days(today);
     let has_today = list.iter().any(|b| b.name == format!("tandem-{y:04}-{m:02}-{dd:02}.db"));
@@ -66,10 +60,7 @@ pub struct CreateReq {
 
 pub async fn create(State(app): State<App>, h: HeaderMap, Json(req): Json<CreateReq>) -> R {
     let c = ctx(&app, &h)?;
-    let info = {
-        let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-        backup::create_manual(&st, &dir(&app), req.label.as_deref())?
-    };
+    let info = heavy(|| backup::create_manual(&app.hub, &dir(&app), req.label.as_deref()))?;
     audit(&app, &c, "backup.create", &info.name);
     Ok(Json(info).into_response())
 }
@@ -91,11 +82,8 @@ pub async fn delete(State(app): State<App>, h: HeaderMap, Path(name): Path<Strin
 
 pub async fn settings(State(app): State<App>, h: HeaderMap, Json(cfg): Json<Settings>) -> R {
     let c = ctx(&app, &h)?;
-    let pruned = {
-        let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-        cfg.save(&st)?;
-        backup::prune(&dir(&app), &cfg)?
-    };
+    cfg.save(&app.hub.store.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let pruned = backup::prune(&dir(&app), &cfg)?;
     audit(
         &app,
         &c,
@@ -113,14 +101,25 @@ pub async fn settings(State(app): State<App>, h: HeaderMap, Json(cfg): Json<Sett
 }
 
 pub async fn download(State(app): State<App>, h: HeaderMap, Path(name): Path<String>) -> R {
-    let c = ctx(&app, &h)?;
+    // Kritisch (ganze Datenbank): frische Bestätigung nötig, siehe `reauth_check`.
+    let c = ctx_fresh(&app, &h)?;
     if !backup::valid_name(&name) {
         return Err(bad("Name ungültig"));
     }
-    let file = tokio::fs::File::open(dir(&app).join(&name)).await.map_err(|_| not_found("Sicherung nicht gefunden"))?;
-    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let d = dir(&app);
+    let src = d.join(&name);
+    if !tokio::fs::try_exists(&src).await.unwrap_or(false) {
+        return Err(not_found("Sicherung nicht gefunden"));
+    }
+    // Bereinigte Kopie (ohne Zugangsdaten) im Temp-Verzeichnis der Sicherungen; der Stream löscht sie danach.
+    let nm = name.clone();
+    let copy = tokio::task::spawn_blocking(move || backup::prepare_download(&d, &nm))
+        .await
+        .map_err(|e| E(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| E(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let len = copy.len;
     audit(&app, &c, "backup.download", &name);
-    let mut res = Response::new(file_stream(file));
+    let mut res = Response::new(file_stream(copy));
     let hh = res.headers_mut();
     hh.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/vnd.sqlite3"));
     hh.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
@@ -128,9 +127,8 @@ pub async fn download(State(app): State<App>, h: HeaderMap, Path(name): Path<Str
     Ok(res)
 }
 
-fn file_stream(file: tokio::fs::File) -> Body {
-    use tokio::io::AsyncReadExt;
-    Body::from_stream(futures_util::stream::unfold(file, |mut f| async move {
+fn file_stream(copy: backup::DownloadCopy) -> Body {
+    Body::from_stream(futures_util::stream::unfold(copy, |mut f| async move {
         let mut buf = vec![0u8; 64 << 10];
         match f.read(&mut buf).await {
             Ok(0) => None,
@@ -308,11 +306,8 @@ pub async fn restore(State(app): State<App>, h: HeaderMap, Path(name): Path<Stri
     }
     let conn = open(&app, &name)?;
     // Sicherheitsnetz: aktuellen Stand vorher sichern
-    let safety = {
-        let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-        backup::create_manual(&st, &dir(&app), Some("vor wiederherstellung"))?
-    };
-    let res = restore_sync(&app, &conn, &req, &c.user.id)?;
+    let safety = heavy(|| backup::create_manual(&app.hub, &dir(&app), Some("vor wiederherstellung")))?;
+    let res = heavy(|| restore_sync(&app, &conn, &req, &c.user.id))?;
     audit(
         &app,
         &c,
@@ -470,7 +465,7 @@ fn tar_response(app: &App, space: String, source: Option<String>, filename: Stri
             async move { tx.send(Ok(Bytes::from(b))).await.is_ok() }
         };
         // Inhalte einsammeln (synchron, je Datei), Anhänge erst beim Schreiben lesen
-        let collected: Result<Vec<(String, u64, Item)>, String> = (|| {
+        let collected: Result<Vec<(String, u64, Item)>, String> = heavy(|| {
             let conn = match &source {
                 Some(n) => Some(backup::open(&dir(&app), n).map_err(|e| e.to_string())?),
                 None => None,
@@ -520,7 +515,7 @@ fn tar_response(app: &App, space: String, source: Option<String>, filename: Stri
             }
             out.sort_by(|a, b| a.0.cmp(&b.0));
             Ok(out)
-        })();
+        });
         let items = match collected {
             Ok(i) => i,
             Err(e) => {

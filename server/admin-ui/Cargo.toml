@@ -1,0 +1,39 @@
+[package]
+name = "tandem-admin-ui"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Tandem Admin-Oberfläche mit Lumivy (Rust/WASM)"
+
+# Eigenständig: nicht Teil des Server-Builds (gebaut über build.sh).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Lumivy 0.4.0 von crates.io (früher lokaler Checkout).
+lumivy = "=0.4.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "CssStyleDeclaration", "DataTransfer", "DomTokenList",
+    "console", "Blob", "Document", "DragEvent", "Element", "Event",
+    "EventTarget", "File", "FileList", "FocusOptions", "Headers", "History",
+    "HtmlAnchorElement", "HtmlDialogElement", "HtmlElement", "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement",
+    "KeyboardEvent", "MouseEvent", "Node", "PointerEvent", "ProgressEvent", "PublicKeyCredential",
+    "Request", "RequestCredentials", "RequestInit", "Response", "ScrollIntoViewOptions", "ScrollLogicalPosition",
+    "Storage", "Text", "Url", "Window", "XmlHttpRequest",
+    "Navigator", "Location", "NodeList", "HtmlCollection", "DomRect", "MediaQueryList",
+    "XmlHttpRequestUpload", "XmlHttpRequestEventTarget",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "debuginfo"

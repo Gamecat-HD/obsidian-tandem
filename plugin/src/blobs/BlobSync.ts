@@ -277,6 +277,20 @@ export class BlobSync {
 		return this.known.get(path);
 	}
 
+	/** Führt der Index eine Fassung, die hier nie ankam? */
+	async outdated(path: string, hash: string): Promise<boolean> {
+		await this.loaded;
+		return this.known.get(path) !== hash && !!this.app.vault.getFileByPath(path);
+	}
+
+	/**
+	 * Verpasste Fassung holen. Anders als bei einer Meldung können mehrere dazwischenliegen: Verglichen wird mit dem Stand,
+	 * den die Datei hier zuletzt hatte; ist auch der unbekannt, bleibt sie als Konfliktkopie erhalten.
+	 */
+	catchUp(path: string, hash: string): Promise<void> {
+		return this.fetch(path, hash, this.known.has(path) ? undefined : "");
+	}
+
 	forget(path: string) {
 		this.remember(path, null);
 	}

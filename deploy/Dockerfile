@@ -1,11 +1,35 @@
 # tandem-server: statisch gelinkte Binärdatei (musl) in einem leeren Image.
 # Build-Kontext: das Verzeichnis server/  (docker build -f ../deploy/Dockerfile .)
+#
+# Die Admin-Oberfläche (Rust/WASM, Lumivy 0.4.0 von crates.io) wird in einer
+# eigenen Stufe gebaut; der Server bettet danach admin-ui/dist/ fest ein.
+
+# --- Admin-Oberfläche (WASM) ---
+FROM rust:1-alpine AS admin-ui
+# bash/awk für build.sh und tools/inline-snippets.sh; binaryen liefert wasm-opt.
+RUN apk add --no-cache bash gawk binaryen \
+    && rustup target add wasm32-unknown-unknown \
+    && cargo install wasm-bindgen-cli --version 0.2.130 --locked
+WORKDIR /src/admin-ui
+COPY admin-ui/ ./
+RUN ./build.sh
+
+# --- Server (musl) ---
 FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-# Abhängigkeiten zwischenspeichern
-RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo build --release && rm -rf src target/release/deps/tandem_server*
+COPY Cargo.toml Cargo.lock build.rs ./
+# Abhängigkeiten zwischenspeichern. build.rs braucht admin-ui/dist/; der leere
+# main.rs baut nur die Abhängigkeiten (mit Platzhalter, TANDEM_SKIP_ADMIN_UI=1).
+RUN mkdir -p src && echo 'fn main(){}' > src/main.rs \
+    && TANDEM_SKIP_ADMIN_UI=1 cargo build --release \
+    && rm -rf target/release/.fingerprint/tandem-server-* \
+              target/release/build/tandem-server-* \
+              target/release/deps/tandem_server* \
+              target/release/tandem-server
+# Echte Quellen und gebaute Oberfläche; ohne entfernte Altartefakte baut Cargo
+# das Binary samt build.rs (und OUT_DIR) neu.
+COPY --from=admin-ui /src/admin-ui/dist ./admin-ui/dist
 COPY src ./src
 RUN cargo build --release && strip target/release/tandem-server && mkdir -p /data
 

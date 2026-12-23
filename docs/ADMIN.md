@@ -1,6 +1,6 @@
 # Admin-Oberfläche
 
-Web-Verwaltung unter `https://<host>/admin/`. Sie wird vom `tandem-server` selbst ausgeliefert, die Dateien liegen in `server/admin-ui/` und werden mit `include_str!` in den Binary eingebettet.
+Web-Verwaltung unter `https://<host>/admin/`. Sie wird vom `tandem-server` selbst ausgeliefert. Die Oberfläche ist in Rust/WASM geschrieben (Framework Lumivy), die Quellen liegen in `server/admin-ui/`, gebaut wird sie mit `server/admin-ui/build.sh`, und die fertigen Dateien aus `server/admin-ui/dist/` werden in den Binary eingebettet.
 
 ## Grundsätze
 
@@ -10,7 +10,7 @@ Web-Verwaltung unter `https://<host>/admin/`. Sie wird vom `tandem-server` selbs
   - **Sitzung:** Cookie `__Host-tandem-admin` (`Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`). Sie läuft nach 30 min ohne Anfrage oder spätestens nach 12 h ab und liegt serverseitig nur als Hash vor.
   - **CSRF-Schutz:** Jede Anfrage außer GET/HEAD an `/admin/api/*` braucht den Header `X-Tandem-Admin: 1`. Zusätzlich muss `Origin` (falls gesendet) zum Host passen.
   - **Bremsen:** Fehlversuche pro IP und pro Konto, ab 5 Fehlern eine Sperre, die sich verdoppelt. TOTP-Codes sind nur einmal gültig.
-  - **Header:** strenge CSP (`script-src 'self'`, keine Inline-Skripte oder -Styles, `frame-ancestors 'none'`), `nosniff`, `no-referrer`. API-Antworten mit `no-store`.
+  - **Header:** strenge CSP (`script-src 'self' 'wasm-unsafe-eval'` für WASM, keine Inline-Skripte, `style-src 'self'` mit `style-src-attr 'unsafe-inline'` für Farbpunkte, `frame-ancestors 'none'`), `nosniff`, `no-referrer`. API-Antworten mit `no-store`.
   - **Audit-Log:** jede Änderung und jede Anmeldung.
   - **Abschalten:** `TANDEM_ADMIN=off` blendet `/admin` komplett aus.
 
@@ -28,25 +28,32 @@ Der Link öffnet die Einrichtung: Passwort festlegen, QR-Code mit der Authentica
 
 Alle Antworten sind JSON, Fehler haben die Form `{"error": "Meldung auf Deutsch"}`. Zeiten sind Unix-Sekunden, nur `ts` im Vault-Index ist in Millisekunden (Plugin-Format).
 `401` heißt: nicht (mehr) angemeldet, also Anmeldemaske zeigen.
+`403` mit `{"error": …, "code": "reauth_required"}` heißt: Die Aktion ist kritisch und die letzte Bestätigung ist älter als 10 min. Nach `POST /admin/api/reauth` die Anfrage wiederholen (siehe „Erneute Bestätigung“ unten).
 
 ### Anmeldung
 
 | Methode | Pfad | Body → Antwort |
 |---|---|---|
-| GET | `/admin/api/me` | → `{user:{id,name,color}, session, expires}` oder 401 |
-| POST | `/admin/api/login` | Schritt 1: `{user, password}` → `{ticket, methods:["passkey"?,"totp"], passkey: null \| PublicKeyCredentialRequestOptions (base64url)}`; 401 / 429. **Noch keine Sitzung.** Das Ticket gilt 5 min für höchstens 5 Versuche |
-| POST | `/admin/api/login/totp` | Schritt 2: `{ticket, code}` → wie `me` (setzt Cookie); 401 (Code falsch/benutzt, Ticket abgelaufen) / 429 |
+| GET | `/admin/api/me` | → `{user:{id,name,color}, session, expires, passkeyOnly, reauthUntil}` oder 401 |
+| POST | `/admin/api/login` | Schritt 1: `{user, password}` → `{ticket, methods:["passkey"?,"totp"?], passkey: null \| PublicKeyCredentialRequestOptions (base64url), passkeyOnly}`; 401 / 429. **Noch keine Sitzung.** Das Ticket gilt 5 min für höchstens 5 Versuche. Bei „Nur Passkey“ ist `methods` nur `["passkey"]` (erst nach richtigem Passwort erkennbar) |
+| POST | `/admin/api/login/totp` | Schritt 2: `{ticket, code}` → wie `me` (setzt Cookie); 401 (Code falsch/benutzt, Ticket abgelaufen) / 403 (Zugang erlaubt nur Passkey) / 429 |
 | POST | `/admin/api/login/passkey` | Schritt 2: `{ticket, credential:{id, response:{clientDataJSON, authenticatorData, signature}}}` (base64url) → wie `me` (setzt Cookie); 401 / 429 |
 | GET | `/admin/api/passkeys` | → `[{id, name, created, lastUsed}]` |
-| POST | `/admin/api/passkeys/options` | → PublicKeyCredentialCreationOptions (base64url, Challenge 5 min an die Sitzung gebunden) |
-| POST | `/admin/api/passkeys` | `{name, credential:{response:{clientDataJSON, attestationObject}}}` → `{id, name}` |
-| DELETE | `/admin/api/passkeys/<id>` | → 204 |
+| POST | `/admin/api/passkeys/options` | → PublicKeyCredentialCreationOptions (base64url, Challenge 5 min an die Sitzung gebunden). **Bestätigung nötig** |
+| POST | `/admin/api/passkeys` | `{name, credential:{response:{clientDataJSON, attestationObject}}}` → `{id, name}`. **Bestätigung nötig** |
+| DELETE | `/admin/api/passkeys/<id>` | → 204; 409, wenn es der letzte Passkey ist und „Nur Passkey“ an ist. **Bestätigung nötig** |
+| GET | `/admin/api/passkey-only` | → `{on}` („Anmeldung nur mit Passkey“; wirkt nur, solange ein Passkey existiert) |
+| PUT | `/admin/api/passkey-only` | `{on}` → `{on}`; 409 beim Einschalten ohne Passkey. **Bestätigung nötig** |
+| GET | `/admin/api/reauth` | → `{fresh, until, methods, passkeyOnly}` (Stand der Bestätigung) |
+| POST | `/admin/api/reauth/options` | → `{methods:["passkey"?,"totp"?], passkey: null \| PublicKeyCredentialRequestOptions, passkeyOnly}` (Challenge 5 min, an die Sitzung gebunden, einmal verwendbar) |
+| POST | `/admin/api/reauth` | `{password, code}` oder `{credential}` (wie `login/passkey`) → `{until}`; 400 (falsch, zählt als Fehlversuch) / 403 (Code bei „Nur Passkey“) / 429 (Sperre) |
+| GET | `/admin/api/reauth/check` | → 204, wenn die Bestätigung noch mindestens 1 min gilt, sonst 403 `reauth_required` (für Downloads per Link) |
 | POST | `/admin/api/logout` | → 204 |
 | POST | `/admin/api/setup/start` | `{code, password}` → `{user, secret, uri, qr}` (`qr` = SVG-Text, nur als `<img src="data:image/svg+xml;charset=utf-8,…">` einbinden) |
 | POST | `/admin/api/setup/check` | `{code}` → `{user, staged}` (Link vorab prüfen; 400 = ungültig/abgelaufen; `staged` = Schritt 1 schon erledigt, das Geheimnis bleibt beim erneuten `start` gleich) |
 | POST | `/admin/api/setup/finish` | `{code, totp}` → wie `me` (setzt Cookie) |
 | GET | `/admin/api/sessions` | → `[{id, created, lastSeen, ip, agent, current}]` |
-| POST | `/admin/api/sessions/end-others` | → `{ended}` |
+| POST | `/admin/api/sessions/end-others` | → `{ended}`. **Bestätigung nötig** |
 
 ### Übersicht, Protokoll
 
@@ -91,7 +98,7 @@ Eine Sicherung ist eine konsistente Kopie der Datenbank (`data/backups/*.db`). A
 | POST | `/admin/api/backups` | `{label?}` → Backup (jetzt sichern) |
 | PUT | `/admin/api/backups/settings` | `{auto, keepDaily, keepWeekly, keepMonthly}` → `{settings, pruned:[name]}` (dünnt sofort aus; 400, wenn automatisch an und alles 0) |
 | DELETE | `/admin/api/backups/{name}` | → 204 |
-| GET | `/admin/api/backups/{name}/download` | Datenbank-Datei (SQLite) als Download |
+| GET | `/admin/api/backups/{name}/download` | Datenbank-Datei (SQLite) als Download, **ohne Zugangsdaten**: - Sitzungen, offene Setup-Codes, offene Einladungscodes, Geräte- und Dienst-Tokens werden geleert, Passwort-Hashes und TOTP-Geheimnisse in `admins` auf leer gesetzt und die Datei danach per `VACUUM` neu geschrieben, damit gelöschte Werte auch nicht in freien Seiten stehen. Passkey-Public-Keys, Personen, Vaults samt Inhalt, Verlauf und Einstellungen bleiben vollständig. Die Sicherung auf dem Server bleibt unverändert vollständig. **Bestätigung nötig** |
 | GET | `/admin/api/backups/{name}/spaces` | → `[{id, name, files}]` (Vaults in der Sicherung) |
 | GET | `/admin/api/backups/{name}/spaces/{space}/files` | → `{files:[Entry + status + livePath?], added:[Entry]}`; `status` vergleicht mit heute: `same` \| `changed` (Inhalt anders) \| `moved` (gleicher Inhalt, heute unter `livePath`) \| `missing` (heute gelöscht/nicht da); `added` = heute vorhandene Dateien, die es in der Sicherung nicht gab |
 | GET | `/admin/api/backups/{name}/spaces/{space}/docs/{doc}` | → md `{id, path, kind, text}`; ink `{…, head, strokes, lines}`; blob `{…, hash, size}` (Stand in der Sicherung, für Vergleich/Vorschau) |
@@ -110,6 +117,8 @@ mkdir -p vault-git && tar -xf notizen.tar -C vault-git && git -C vault-git add -
 
 Die Wiederherstellung läuft wie jede Admin-Änderung über den Hub. Verbundene Geräte übernehmen sie sofort. Eine ganze Datenbank-Sicherung zurückspielen (Notfall) geht nur auf dem Server: Container stoppen, `.db` nach `/data/tandem.db` kopieren, starten.
 
+**Download vs. vollständige Wiederherstellung:** Für den Download erzeugt der Server eine temporäre Kopie im Sicherungsverzeichnis (nur für den Besitzer lesbar, Name `.tandem-download-*.tmp`), leert darin die Zugangsdaten-Tabellen bzw. -Spalten (siehe Tabelle) und löscht die Kopie nach dem Streamen. Ein Wiederherstellen einzelner Dateien bzw. ganzer Vaults (`/backups/{name}/restore`) berührt keine Zugangsdaten und funktioniert daher auch mit einer heruntergeladenen Datei, wenn man sie auf dem Server ablegt. Eine heruntergeladene Datei ersetzt **nicht** die Admin-Anmeldung: `admins` hat dort leere Hashes/Geheimnisse, `admin_sessions`, `admin_setup`, `tokens` und offene `invites` fehlen. Wer eine solche Datei als `/data/tandem.db` einsetzt, muss den Admin-Zugang per `tandem-server admin setup <person>` neu einrichten. Für eine vollständige Wiederherstellung inklusive Admin-Anmeldung die unveränderte Sicherung auf dem Server verwenden. Ein Upload einer Sicherungsdatei über die Admin-API gibt es nicht.
+
 ### Personen und Geräte
 
 Ein Gerät (Token) gehört zu genau einem Vault, weil Anmeldung und Plugin-Einstellungen in Obsidian je Vault getrennt liegen. Zwei Vaults auf einem Rechner sind also zwei Einträge. Verwaltet werden sie im Vault unter „Geräte“ oder bei der Person, dort nach Vault gruppiert. Das Token kommt nur an seinen Vault (WebSocket und HTTP), Vault-Mitgliedschaft der Person vorausgesetzt.
@@ -122,7 +131,7 @@ Ein Token ohne Vault (vor 0.6 ausgestellt oder per `token issue`) bindet sich be
 | POST | `/admin/api/users` | `{id, name, color?}` → User (409, wenn es die Kennung schon gibt) |
 | PATCH | `/admin/api/users/{id}` | `{name?, color?}` → 204 |
 | DELETE | `/admin/api/users/{id}` | → 204 (nicht sich selbst) |
-| POST | `/admin/api/users/{id}/invite` | `{hours?, space?}` → `{code, hours, space}` (mit `space` gilt das Gerät nur für diesen Vault; 400 ohne Zugriff der Person) |
+| POST | `/admin/api/users/{id}/invite` | `{hours?, space?}` → `{code, hours, space}` (mit `space` gilt das Gerät nur für diesen Vault; 400 ohne Zugriff der Person). **Bestätigung nötig** |
 | POST | `/admin/api/devices/{deviceId}/revoke` | → 204 (Gerät wird sofort getrennt) |
 | POST | `/admin/api/devices/{deviceId}/unrevoke` | → 204 (Sperre aufheben) |
 | POST | `/admin/api/devices/{deviceId}/space` | `{space}` → 204 (Gerät einem Vault zuordnen, verbindet sich neu; 400 ohne Zugriff der Person) |
@@ -136,9 +145,9 @@ Ein Dienst ist eine Person mit der Markierung `service`: Er hat in jedem Vault n
 | Methode | Pfad | Body → Antwort |
 |---|---|---|
 | GET | `/admin/api/services` | → `[{id, name, color, spaces:[{id,name,role}], tokens:[{id, device, space, created, lastSeen, revoked}], feeds}]` (`feeds` = offene Änderungs-Feeds, `lastSeen` = letzter Zugriff) |
-| POST | `/admin/api/services` | `{id, name, spaces: [vault…]}` → `{id, token}` (Token nur in dieser Antwort) |
-| POST | `/admin/api/services/{id}/token` | → `{token}` (neuer Token, alle alten gesperrt; offene Feeds enden spätestens nach einer Minute) |
-| POST | `/admin/api/users/{id}/service` | → 204 (Person als Dienst übernehmen: Tokens bleiben gültig, Rollen werden „Lesen“, offene Einladungen verfallen) |
+| POST | `/admin/api/services` | `{id, name, spaces: [vault…]}` → `{id, token}` (Token nur in dieser Antwort). **Bestätigung nötig** |
+| POST | `/admin/api/services/{id}/token` | → `{token}` (neuer Token, alle alten gesperrt; offene Feeds enden spätestens nach einer Minute). **Bestätigung nötig** |
+| POST | `/admin/api/users/{id}/service` | → 204 (Person als Dienst übernehmen: Tokens bleiben gültig, Rollen werden „Lesen“, offene Einladungen verfallen). **Bestätigung nötig** |
 
 Sperren, Entsperren, Löschen eines Tokens sowie Vault-Zugriff, Umbenennen und Löschen des Dienstes laufen über die Routen für Geräte, Personen und Mitglieder.
 
@@ -181,22 +190,36 @@ Alle Schreibzugriffe laufen über den Hub wie Updates eines Clients. Verbundene 
 
 - Ink-Flächen (`.ink`) sind in der Oberfläche nur lesbar. Wiederherstellen aus dem Verlauf geht nur für Notizen, Ink-Flächen stellt man in Obsidian wieder her.
 - Snapshots für den Verlauf entstehen höchstens stündlich beim Verdichten. Eine frisch angelegte Notiz hat daher noch keinen Verlauf.
-- Die IP für die Fehlversuchs-Bremse kommt aus `CF-Connecting-IP` / `X-Real-IP`. Wer den Server unter Umgehung von Cloudflare erreicht, kann sie fälschen. Die Sperre pro Konto (ab 5 Fehlern) greift trotzdem.
-- Die TOTP-Geheimnisse liegen in der Datenbank (`admins`) und damit auch in den täglichen Sicherungen.
+- Die IP für die Fehlversuchs-Bremse ist die Adresse der Verbindung bzw. hinter einem eingetragenen Proxy die von ihm gemeldete (`TANDEM_TRUSTED_PROXIES`, siehe [INSTALL.md](INSTALL.md#13-reverse-proxy-mit-https)). Ohne diese Einstellung zählen hinter einem Proxy alle Anfragen unter der Proxy-Adresse.
+- Die Bremse pro Kennung lebt im Arbeitsspeicher und beginnt nach einem Neustart von vorn.
+- Die TOTP-Geheimnisse liegen in der Datenbank (`admins`) und damit in den Sicherungen auf dem Server. Heruntergeladene Sicherungen enthalten sie nicht (siehe oben); die Sicherungen auf dem Server müssen deshalb genauso geschützt werden wie die Datenbank selbst.
 
 ## Entwickeln
 
+Die Oberfläche wird mit `server/admin-ui/build.sh` gebaut. Voraussetzungen: `rustup target add wasm32-unknown-unknown` und `wasm-bindgen-cli 0.2.130` (`cargo install wasm-bindgen-cli --version 0.2.130`); `wasm-opt` ist optional und wird zur Optimierung der WASM-Datei genutzt, wenn vorhanden. Ergebnis ist `server/admin-ui/dist/` (`index.html`, `boot.js`, `app.css`, `admin.js`, `admin_bg.wasm`), das der Server-Build einbettet.
+
 ```bash
+server/admin-ui/build.sh
 cd server && cargo build
-TANDEM_ADMIN_UI_DIR=$PWD/admin-ui ./target/debug/tandem-server --data /tmp/t serve   # UI-Dateien live von der Platte
+TANDEM_ADMIN_UI_DIR=$PWD/admin-ui/dist ./target/debug/tandem-server --data /tmp/t serve   # UI-Dateien live von der Platte
 ```
+
+Lokales Testen mit echtem Server und Testdaten: `server/admin-ui/dev.sh` (baut Oberfläche und Server, startet auf `localhost:8790` unter `/admin/`; Befehle `start`, `stop`, `reset`, `code`, `logs`).
+
+Bekannte Lumivy-Lücke: `Scope::dispose()` gibt Signale nicht frei. Gemessen werden ca. 30–40 KB WASM-Speicher pro Seitenwechsel; ein Neuladen der Seite setzt den Speicher zurück.
+
 Tests: `cargo test` (TOTP-Vektoren aus RFC 6238, Passwörter, Diff, Index) und `TANDEM_SERVER=rust node e2e/run.mjs m12` (Admin-Änderungen in echten Obsidian-Instanzen).
 
 ## Anmeldung: wie sie abgesichert ist
 
-- **Zwei Schritte:** Kennung + Passwort (Argon2id) ergeben nur ein Ticket. Eine Sitzung gibt es erst mit dem zweiten Faktor: dem 6-stelligen Code (TOTP) oder einem **Passkey** (WebAuthn, ES256/EdDSA/RS256, Nutzerprüfung per PIN/Biometrie Pflicht). Passkeys richtet man angemeldet unter „Konto“ ein. Der Code bleibt als Rückfallweg.
+- **Zwei Schritte:** Kennung + Passwort (Argon2id) ergeben nur ein Ticket. Eine Sitzung gibt es erst mit dem zweiten Faktor: dem 6-stelligen Code (TOTP) oder einem **Passkey** (WebAuthn, ES256/EdDSA/RS256, Nutzerprüfung per PIN/Biometrie Pflicht). Passkeys richtet man angemeldet unter „Konto“ ein. Der Code bleibt als Rückfallweg, außer „Anmeldung nur mit Passkey“ ist eingeschaltet.
 - **Passkeys** sind an die Domain gebunden (`TANDEM_PUBLIC_URL` bzw. Host). Eine Phishing-Seite bekommt keine gültige Antwort. Der Signaturzähler erkennt kopierte Schlüssel. Ein neuer Einrichtungslink (`admin setup`) löscht alle Passkeys des Zugangs.
 - **Codes** gelten nur einmal, auch bei zwei gleichzeitigen Anmeldungen (bedingtes Speichern des Zeitschritts).
-- **Fehlversuche:** pro Konto ab 5 Fehlern Sperre ab 15 min, die sich je weitere 5 verdoppelt (max. 24 h). Pro IP höchstens 10 Fehlversuche in 15 min. Die IP stammt aus `CF-Connecting-IP`/`X-Real-IP`/`X-Forwarded-For`. Ist der Server an Cloudflare/dem Proxy vorbei direkt erreichbar, lässt sich die IP fälschen. Deshalb den Ursprungsserver per Firewall nur für den Proxy öffnen. Die Kontosperre gilt unabhängig davon.
+- **Fehlversuche beim Passwort:** keine Kontosperre, damit Fremde einen Admin nicht aussperren können. Nach 5 falschen Passwörtern für eine Kennung in 15 min wird sie gebremst: Jeder weitere Versuch wartet 2 s und läuft einzeln (höchstens ein Versuch alle 2 s, über alle IPs zusammen). Das richtige Passwort kommt trotzdem durch und hebt die Bremse auf. Unbekannte Kennungen werden genauso gebremst und bekommen dieselbe Antwort (401, gleicher Text, gleiche Argon2-Arbeit), die Kennung lässt sich also nicht erraten. Pro IP höchstens 10 Fehlversuche in 15 min (danach 429). Die Tabellen dafür sind auf 10 000 Einträge begrenzt.
+- **Fehlversuche beim zweiten Faktor** (Code/Passkey, erst nach richtigem Passwort möglich): ab 5 Fehlern Sperre des Kontos ab 15 min, die sich je weitere 5 verdoppelt (max. 24 h). Aufheben mit `admin setup`.
+- **Anmeldung nur mit Passkey** (Schalter unter „Konto“ → Passkeys): Der Code aus der Authenticator-App gilt dann weder beim Anmelden noch zum Bestätigen; eine Phishing-Seite, die Passwort und Code abfängt und weiterreicht, kommt so nicht mehr hinein. Einschalten geht nur mit mindestens einem Passkey. Den letzten Passkey kann man nicht entfernen, solange der Schalter an ist (der Server lehnt mit 409 ab, statt den Schalter still auszuschalten – der Schutz wird nie unbemerkt schwächer, und aussperren kann man sich so nicht). Steht der Schalter an, ohne dass ein Passkey existiert (z. B. eingespielte Datenbank), wirkt er nicht. Ob der Schalter an ist, verrät der Server erst nach richtigem Passwort. **Notfall** (alle Passkeys verloren): `docker exec tandem /tandem-server admin setup <kennung>` – der neue Einrichtungslink setzt Passwort und Code neu, löscht die Passkeys und schaltet „Nur Passkey“ aus.
+- **Erneute Bestätigung** für kritische Aktionen: Passkey hinzufügen oder entfernen, „Nur Passkey“ umschalten, Schnittstelle anlegen, Token neu erzeugen, Person als Schnittstelle übernehmen, Einladungscode erzeugen, andere Sitzungen beenden, Sicherung herunterladen. Dafür muss die letzte Bestätigung höchstens 10 min zurückliegen (die Anmeldung zählt als Bestätigung), sonst antwortet der Server mit 403 `reauth_required`. Bestätigt wird mit Passwort + Code oder Passkey (bei „Nur Passkey“ nur Passkey) über `POST /admin/api/reauth`. Es gelten dieselben Bremsen wie beim zweiten Faktor (IP-Bremse, Kontosperre, Fehlversuche im Audit-Log); falsches Passwort und falscher Code bekommen dieselbe Antwort, und ein Code wird erst verbraucht, wenn auch das Passwort stimmt. Erfolg steht als `reauth` im Audit-Log. Die Oberfläche zeigt den Dialog „Aktion bestätigen“ und wiederholt danach die Anfrage; vor einem Sicherungs-Download fragt sie `reauth/check` ab. So kann eine gestohlene Sitzung (offener Rechner) nicht unbemerkt einen eigenen Passkey hinterlegen, Tokens erzeugen oder die Datenbank ziehen.
+- **Client-IP:** Adresse der Verbindung oder, nur von eingetragenen Proxys, aus `X-Forwarded-For` (von rechts) bzw. dem eingestellten Header (`TANDEM_TRUSTED_PROXIES`, `TANDEM_CLIENT_IP_HEADER`, siehe [INSTALL.md](INSTALL.md#13-reverse-proxy-mit-https)). Fremde Clients können ihre IP so nicht mehr frei wählen.
+- **Audit-Log:** höchstens 5000 Admin-Aktionen und getrennt davon 1000 Fehlversuche (`login.failed`). Fehlversuche mit unbekannter Kennung stehen nur im Server-Log, nicht im Audit-Log, damit Unangemeldete die Spuren echter Admin-Aktionen nicht verdrängen können.
 - **Sitzung:** Cookie `__Host-…; Secure; HttpOnly; SameSite=Strict`, 30 min Leerlauf, höchstens 12 h. Schreibende Anfragen brauchen den Header `X-Tandem-Admin: 1` und eine passende `Origin` (CSRF).
-- Geprüft durch `node e2e/run.mjs m15` (u. a. alle Routen ohne Sitzung, Replay, Phishing-Origin, Passkey ohne Passwort-Schritt).
+- Geprüft durch `node e2e/run.mjs m15` (u. a. alle Routen ohne Sitzung, Replay, Phishing-Origin, Passkey ohne Passwort-Schritt, „Nur Passkey“, Bestätigung per Passkey) und `cargo test` (`admin::login_tests`).

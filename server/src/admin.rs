@@ -8,7 +8,7 @@ use crate::auth;
 use crate::codec;
 use crate::db::{self, User, now, sha256_hex};
 use crate::hub::HubError;
-use crate::server::{App, client_ip};
+use crate::server::{App, RATE_TABLE_MAX, RateTable, client_ip};
 use crate::vault::{self, Entry};
 use crate::webauthn;
 use axum::body::Body;
@@ -34,7 +34,9 @@ mod ui {
 }
 
 const COOKIE: &str = "__Host-tandem-admin";
-const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self'; \
+/// CSP für die Admin-Oberfläche: WASM und style-Attribute (z. B. Farbpunkte) erlaubt.
+const PAGE_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
+style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self'; \
 connect-src 'self'; frame-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 /// Für Dateien aus dem Vault: in einer Sandbox ohne Skripte (schützt z. B. vor SVG mit JavaScript).
 pub(crate) const RAW_CSP: &str = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
@@ -50,26 +52,36 @@ struct Ticket {
 }
 
 pub struct AdminState {
-    /// IP → (Fehlversuche, Beginn des Fensters)
-    fails: Mutex<HashMap<String, (u32, Instant)>>,
+    /// IP → Fehlversuche im Fenster (begrenzte Größe)
+    fails: Mutex<RateTable>,
+    /// Kennung eines bestehenden Admins → falsche Passwörter im Fenster (nur so viele Einträge wie Admins)
+    pw_fails: Mutex<RateTable>,
+    /// Unbekannte Kennung → falsche Passwörter (begrenzt): gleiche Bremse wie bei echten Konten, damit
+    /// sich an der Antwort nicht ablesen lässt, ob es die Kennung gibt.
+    pw_fails_unknown: Mutex<RateTable>,
+    /// Gebremste Anmeldungen laufen einzeln und mit Pause (siehe `brake`).
+    brake: tokio::sync::Mutex<()>,
     /// sha256(Ticket) → Zwischenstand der Anmeldung (5 min, höchstens 5 Versuche)
     tickets: Mutex<HashMap<String, Ticket>>,
     /// Sitzungs-ID → Challenge zum Einrichten eines Passkeys (5 min)
     reg: Mutex<HashMap<String, (Vec<u8>, Instant)>>,
+    /// Sitzungs-ID → Challenge für die erneute Bestätigung per Passkey (5 min)
+    reauth: Mutex<HashMap<String, (Vec<u8>, Instant)>>,
     /// Argon2 braucht ~19 MiB pro Lauf – nie mehrere gleichzeitig (128-MiB-Container).
     argon: Semaphore,
-    /// Entwicklung: UI-Dateien bei jeder Anfrage von hier lesen statt eingebettet.
-    ui_dir: Option<std::path::PathBuf>,
 }
 
 impl AdminState {
     pub fn new() -> Self {
         Self {
-            fails: Mutex::default(),
+            fails: Mutex::new(RateTable::new(IP_WINDOW, RATE_TABLE_MAX)),
+            pw_fails: Mutex::new(RateTable::new(PW_WINDOW, RATE_TABLE_MAX)),
+            pw_fails_unknown: Mutex::new(RateTable::new(PW_WINDOW, RATE_TABLE_MAX)),
+            brake: tokio::sync::Mutex::new(()),
             tickets: Mutex::default(),
             reg: Mutex::default(),
+            reauth: Mutex::default(),
             argon: Semaphore::new(1),
-            ui_dir: std::env::var_os("TANDEM_ADMIN_UI_DIR").map(Into::into),
         }
     }
 }
@@ -88,6 +100,10 @@ pub fn router() -> Router<App> {
         .route("/passkeys", get(passkeys_list).post(passkey_add))
         .route("/passkeys/options", post(passkey_options))
         .route("/passkeys/{id}", axum::routing::delete(passkey_remove))
+        .route("/passkey-only", get(passkey_only_get).put(passkey_only_set))
+        .route("/reauth", get(reauth_state).post(reauth).layer(DefaultBodyLimit::max(16 << 10)))
+        .route("/reauth/options", post(reauth_options))
+        .route("/reauth/check", get(reauth_check))
         .route("/logout", post(logout))
         .route("/setup/start", post(setup_start).layer(DefaultBodyLimit::max(16 << 10)))
         .route("/setup/finish", post(setup_finish).layer(DefaultBodyLimit::max(16 << 10)))
@@ -137,9 +153,13 @@ pub fn router() -> Router<App> {
         .layer(middleware::from_fn(csrf_guard));
     Router::new()
         .route("/admin", get(|| async { Redirect::permanent("/admin/") }))
-        .route("/admin/", get(|s: State<App>, h: HeaderMap, u: axum::http::Uri| static_file(s, h, u, "index.html")))
-        .route("/admin/app.css", get(|s: State<App>, h: HeaderMap, u: axum::http::Uri| static_file(s, h, u, "app.css")))
-        .route("/admin/app.js", get(|s: State<App>, h: HeaderMap, u: axum::http::Uri| static_file(s, h, u, "app.js")))
+        .route("/admin/", get(admin_index))
+        .route("/admin/app.css", get(admin_css))
+        .route("/admin/boot.js", get(admin_boot))
+        .route("/admin/admin.js", get(admin_admin))
+        .route("/admin/admin_bg.wasm", get(admin_wasm))
+        .route("/admin2", get(|| async { Redirect::permanent("/admin/") }))
+        .route("/admin2/", get(|| async { Redirect::permanent("/admin/") }))
         .nest("/admin/api", api)
         .layer(middleware::from_fn(security_headers))
 }
@@ -186,49 +206,111 @@ async fn csrf_guard(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-fn ui_source(app: &App, name: &str) -> String {
-    match &app.admin.ui_dir {
-        Some(dir) => std::fs::read_to_string(dir.join(name)).unwrap_or_default(),
-        None => match name {
-            "index.html" => ui::INDEX_HTML,
-            "app.css" => ui::APP_CSS,
-            _ => ui::APP_JS,
-        }
-        .to_string(),
-    }
+fn short_hash_bytes(b: &[u8]) -> String {
+    sha256_hex(b)[..16].to_string()
 }
 
-fn short_hash(s: &str) -> String {
-    sha256_hex(s.as_bytes())[..16].to_string()
+/// Eingebettete Datei: Inhalt, brotli-Fassung (falls vorhanden) und Hash – einmal beim ersten Abruf berechnet.
+struct Asset {
+    body: axum::body::Bytes,
+    br: Option<&'static [u8]>,
+    ct: &'static str,
+    hash: String,
+    /// `?v=<Hash>` darf dauerhaft gecacht werden
+    versioned: bool,
 }
 
-/// Statische Dateien. Cloudflare überschreibt `no-cache` bei .js/.css mit seiner Browser-Cache-TTL (4 h) –
-/// darum verweist index.html auf `app.js?v=<Hash>`: jede neue Fassung hat eine neue Adresse, versionierte
-/// Abrufe dürfen dauerhaft gecacht werden. index.html selbst wird immer neu geprüft.
-async fn static_file(State(app): State<App>, h: HeaderMap, uri: axum::http::Uri, name: &'static str) -> Response {
-    let mut body = ui_source(&app, name);
-    if name == "index.html" {
-        for asset in ["app.css", "app.js"] {
-            let v = short_hash(&ui_source(&app, asset));
-            body = body.replace(&format!("\"./{asset}\""), &format!("\"./{asset}?v={v}\""));
-        }
-    }
-    let etag = format!("\"{}\"", short_hash(&body));
-    let ct = match name {
-        "index.html" => "text/html; charset=utf-8",
-        "app.css" => "text/css; charset=utf-8",
-        _ => "text/javascript; charset=utf-8",
-    };
-    // Nur die passende Version dauerhaft cachen (eine veraltete ?v= aus einem alten index.html nicht festnageln).
-    let versioned = name != "index.html"
-        && uri.query().and_then(|q| q.strip_prefix("v=")).is_some_and(|v| v == short_hash(&body))
-        && app.admin.ui_dir.is_none();
+/// Nimmt der Client brotli an? (`br;q=0` heißt nein; `*` reicht uns nicht.)
+fn accepts_br(h: &HeaderMap) -> bool {
+    h.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|e| {
+        let mut p = e.split(';').map(str::trim);
+        let name = p.next().unwrap_or("");
+        let q = p.filter_map(|p| p.split_once('=')).find(|(k, _)| k.trim().eq_ignore_ascii_case("q"));
+        let q = q.and_then(|(_, v)| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
+        name.eq_ignore_ascii_case("br") && q > 0.0
+    })
+}
+
+/// Kennt der Client diese Fassung schon? Verglichen wird schwach: Proxys machen aus `"x"` gern `W/"x"`.
+fn etag_matches(h: &HeaderMap, etag: &str) -> bool {
+    let tags = h.get_all(header::IF_NONE_MATCH).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(','));
+    tags.map(str::trim).any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag)
+}
+
+/// Antwort für statische Dateien: ETag je Fassung, Cache-Control (nur passende `?v=<Hash>` dauerhaft) und 304.
+fn cached_response(h: &HeaderMap, uri: &axum::http::Uri, a: &Asset) -> Response {
+    let br = a.br.filter(|_| accepts_br(h));
+    let etag = if br.is_some() { format!("\"{}-br\"", a.hash) } else { format!("\"{}\"", a.hash) };
+    let versioned = a.versioned && uri.query().and_then(|q| q.strip_prefix("v=")).is_some_and(|v| v == a.hash);
     let cc = if versioned { "public, max-age=31536000, immutable" } else { "no-cache" };
     let cache = [(header::CACHE_CONTROL, cc), (header::ETAG, etag.as_str())];
-    if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
-        return (StatusCode::NOT_MODIFIED, cache).into_response();
+    let mut res = if etag_matches(h, &etag) {
+        (StatusCode::NOT_MODIFIED, cache).into_response()
+    } else {
+        let mut r = (cache, [(header::CONTENT_TYPE, a.ct)]).into_response();
+        *r.body_mut() = match br {
+            Some(b) => {
+                r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
+                Body::from(b)
+            }
+            None => Body::from(a.body.clone()),
+        };
+        r
+    };
+    if a.br.is_some() {
+        res.headers_mut().insert(header::VARY, HeaderValue::from_static("accept-encoding"));
     }
-    (cache, [(header::CONTENT_TYPE, ct)], body).into_response()
+    res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(PAGE_CSP));
+    res
+}
+
+async fn admin_index(h: HeaderMap, u: axum::http::Uri) -> Response {
+    admin_file(h, u, "index.html")
+}
+async fn admin_css(h: HeaderMap, u: axum::http::Uri) -> Response {
+    admin_file(h, u, "app.css")
+}
+async fn admin_boot(h: HeaderMap, u: axum::http::Uri) -> Response {
+    admin_file(h, u, "boot.js")
+}
+async fn admin_admin(h: HeaderMap, u: axum::http::Uri) -> Response {
+    admin_file(h, u, "admin.js")
+}
+async fn admin_wasm(h: HeaderMap, u: axum::http::Uri) -> Response {
+    admin_file(h, u, "admin_bg.wasm")
+}
+
+/// Statische Dateien der Admin-Oberfläche (/admin/). Eingebettet, eigene CSP.
+/// Cloudflare überschreibt `no-cache` bei .js/.css mit seiner Browser-Cache-TTL (4 h) –
+/// darum verweist index.html auf `<asset>?v=<Hash>`: jede neue Fassung hat eine neue Adresse,
+/// versionierte Abrufe dürfen dauerhaft gecacht werden. index.html selbst wird immer neu geprüft.
+fn admin_file(h: HeaderMap, uri: axum::http::Uri, name: &'static str) -> Response {
+    static ASSETS: std::sync::OnceLock<Vec<(&str, Asset)>> = std::sync::OnceLock::new();
+    let assets = ASSETS.get_or_init(|| {
+        const JS: &str = "text/javascript; charset=utf-8";
+        let files: [(&str, &'static [u8], &'static [u8], &str); 4] = [
+            ("app.css", ui::ADMIN_APP_CSS.as_bytes(), ui::ADMIN_APP_CSS_BR, "text/css; charset=utf-8"),
+            ("boot.js", ui::ADMIN_BOOT_JS.as_bytes(), ui::ADMIN_BOOT_JS_BR, JS),
+            ("admin.js", ui::ADMIN_JS.as_bytes(), ui::ADMIN_JS_BR, JS),
+            ("admin_bg.wasm", ui::ADMIN_BG_WASM, ui::ADMIN_BG_WASM_BR, "application/wasm"),
+        ];
+        let mut index = ui::ADMIN_INDEX_HTML.to_string();
+        let mut out = Vec::new();
+        for (name, body, br, ct) in files {
+            let hash = short_hash_bytes(body);
+            index = index.replace(&format!("\"./{name}\""), &format!("\"./{name}?v={hash}\""));
+            // Winzige Dateien werden durch brotli nicht kleiner.
+            let br = (br.len() < body.len()).then_some(br);
+            out.push((name, Asset { body: axum::body::Bytes::from_static(body), br, ct, hash, versioned: true }));
+        }
+        let hash = short_hash_bytes(index.as_bytes());
+        out.push(("index.html", Asset { body: index.into(), br: None, ct: "text/html; charset=utf-8", hash, versioned: false }));
+        out
+    });
+    match assets.iter().find(|a| a.0 == name) {
+        Some((_, a)) => cached_response(&h, &uri, a),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 // ── Fehler, Sitzung ──────────────────────────────────────────────────
@@ -237,6 +319,10 @@ pub struct E(StatusCode, String);
 
 impl IntoResponse for E {
     fn into_response(self) -> Response {
+        // Erneute Bestätigung nötig: zusätzlich ein maschinenlesbarer Code (die UI zeigt dann den Dialog).
+        if self.0 == StatusCode::FORBIDDEN && self.1 == REAUTH_MSG {
+            return (self.0, Json(json!({ "error": self.1, "code": REAUTH_CODE }))).into_response();
+        }
         (self.0, Json(json!({ "error": self.1 }))).into_response()
     }
 }
@@ -279,6 +365,8 @@ struct Ctx {
     sid: String,
     ip: String,
     expires: i64,
+    /// Zuletzt bestätigt (Anmeldung oder `POST /reauth`), Unix-Sekunden.
+    auth_at: i64,
 }
 
 fn cookie_token(h: &HeaderMap) -> Option<String> {
@@ -295,8 +383,36 @@ fn cookie_token(h: &HeaderMap) -> Option<String> {
 fn ctx(app: &App, h: &HeaderMap) -> Result<Ctx, E> {
     let unauth = || E(StatusCode::UNAUTHORIZED, "Bitte anmelden".into());
     let t = cookie_token(h).ok_or_else(unauth)?;
-    let (user, sid, expires) = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).session(&t).ok().flatten().ok_or_else(unauth)?;
-    Ok(Ctx { user, sid, ip: client_ip(h), expires })
+    let s = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).session(&t).ok().flatten().ok_or_else(unauth)?;
+    Ok(Ctx { user: s.user, sid: s.sid, ip: client_ip(h), expires: s.expires, auth_at: s.auth_at })
+}
+
+// ── Erneute Bestätigung (Step-up) ────────────────────────────────────
+
+/// So lange gilt eine Bestätigung (Anmeldung oder `POST /reauth`) für kritische Aktionen.
+const REAUTH_WINDOW: i64 = 10 * 60;
+const REAUTH_CODE: &str = "reauth_required";
+const REAUTH_MSG: &str = "Diese Aktion muss erneut bestätigt werden.";
+
+/// Kritische Aktion: verlangt eine Bestätigung, die höchstens `REAUTH_WINDOW` zurückliegt,
+/// sonst 403 mit `code: "reauth_required"`.
+fn fresh(c: &Ctx) -> Result<(), E> {
+    fresh_for(c, 0)
+}
+
+/// Wie `fresh`, aber die Bestätigung muss noch mindestens `margin` Sekunden gelten.
+fn fresh_for(c: &Ctx, margin: i64) -> Result<(), E> {
+    if now() + margin > c.auth_at + REAUTH_WINDOW {
+        return Err(E(StatusCode::FORBIDDEN, REAUTH_MSG.into()));
+    }
+    Ok(())
+}
+
+/// Angemeldet und frisch bestätigt (für Handler in Untermodulen).
+fn ctx_fresh(app: &App, h: &HeaderMap) -> Result<Ctx, E> {
+    let c = ctx(app, h)?;
+    fresh(&c)?;
+    Ok(c)
 }
 
 fn session_cookie(token: &str) -> String {
@@ -317,16 +433,41 @@ fn me_json(c: &Ctx) -> Value {
 const IP_WINDOW: Duration = Duration::from_secs(15 * 60);
 const IP_MAX_FAILS: u32 = 10;
 
+/// Falsche Passwörter pro Kennung: Fenster, freie Versuche, danach Pause je Versuch.
+/// Keine Sperre – ein Fremder kann den Admin so nicht aussperren, nur um `PW_BRAKE` verlangsamen.
+/// Raten bleibt aussichtslos: gebremst höchstens ein Versuch pro `PW_BRAKE` (≈ 43 000 am Tag, über alle
+/// IPs zusammen) gegen ein Passwort ab 12 Zeichen, dazu die IP-Bremse und danach noch der zweite Faktor.
+const PW_WINDOW: Duration = Duration::from_secs(15 * 60);
+const PW_FREE: u32 = 5;
+const PW_BRAKE: Duration = Duration::from_secs(2);
+/// Länger wartet eine gebremste Anmeldung nicht auf ihren Platz in der Schlange.
+const PW_BRAKE_QUEUE: Duration = Duration::from_secs(15);
+
+/// `ip` ist immer eine gültige IP (oder „unbekannt“, siehe `client_ip`), die Tabelle ist begrenzt.
 fn ip_blocked(app: &App, ip: &str) -> bool {
-    let mut f = app.admin.fails.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    f.retain(|_, (_, t)| now.duration_since(*t) < IP_WINDOW);
-    f.get(ip).is_some_and(|(n, _)| *n >= IP_MAX_FAILS)
+    app.admin.fails.lock().unwrap_or_else(|e| e.into_inner()).count(ip) >= IP_MAX_FAILS
 }
 
 fn ip_failed(app: &App, ip: &str) {
-    let mut f = app.admin.fails.lock().unwrap_or_else(|e| e.into_inner());
-    f.entry(ip.to_string()).or_insert((0, Instant::now())).0 += 1;
+    app.admin.fails.lock().unwrap_or_else(|e| e.into_inner()).hit(ip);
+}
+
+fn pw_table(app: &App, known: bool) -> &Mutex<RateTable> {
+    if known { &app.admin.pw_fails } else { &app.admin.pw_fails_unknown }
+}
+
+/// Nach `PW_FREE` falschen Passwörtern für diese Kennung: einzeln anstellen und `PW_BRAKE` warten.
+/// Bestehende und unbekannte Kennungen werden gleich behandelt. Der zurückgegebene Guard hält die
+/// Schlange bis nach der Passwortprüfung.
+async fn brake<'a>(app: &'a App, uid: &str, known: bool) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>, E> {
+    if pw_table(app, known).lock().unwrap_or_else(|e| e.into_inner()).count(uid) < PW_FREE {
+        return Ok(None);
+    }
+    let guard = tokio::time::timeout(PW_BRAKE_QUEUE, app.admin.brake.lock())
+        .await
+        .map_err(|_| E(StatusCode::TOO_MANY_REQUESTS, "Server ausgelastet – bitte gleich erneut versuchen".into()))?;
+    tokio::time::sleep(PW_BRAKE).await;
+    Ok(Some(guard))
 }
 
 /// Argon2 nacheinander; wer länger als 5 s warten müsste, bekommt 429 (gegen aufgestaute Anfragen).
@@ -344,7 +485,18 @@ async fn argon_verify(app: &App, pw: String, hash: String) -> Result<bool, E> {
 
 async fn me(State(app): State<App>, h: HeaderMap) -> R {
     let c = ctx(&app, &h)?;
-    Ok(Json(me_json(&c)).into_response())
+    let mut v = me_json(&c);
+    v["passkeyOnly"] = json!(passkey_only_active(&app, &c.user.id)?);
+    v["reauthUntil"] = json!(c.auth_at + REAUTH_WINDOW);
+    Ok(Json(v).into_response())
+}
+
+/// „Nur Passkey“ wirkt nur, solange mindestens ein Passkey existiert (sonst Ausweichweg TOTP,
+/// damit z. B. eine eingespielte Datenbank ohne Passkeys niemanden aussperrt).
+fn passkey_only_active(app: &App, uid: &str) -> Result<bool, E> {
+    let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
+    let on = st.admin_cred(uid)?.is_some_and(|c| c.passkey_only);
+    Ok(on && !st.passkeys(uid)?.is_empty())
 }
 
 #[derive(Deserialize)]
@@ -356,14 +508,27 @@ struct LoginReq {
 const TICKET_TTL: Duration = Duration::from_secs(5 * 60);
 const TICKET_TRIES: u32 = 5;
 
-fn login_failed(app: &App, ip: &str, uid: &str, why: &str) -> E {
+const LOGIN_FAILED: &str = "Anmeldung fehlgeschlagen: Kennung oder Passwort stimmt nicht.";
+const PASSKEY_ONLY_LOGIN: &str = "Für diesen Zugang ist nur die Anmeldung mit Passkey erlaubt.";
+
+/// Schritt 1 fehlgeschlagen – dieselbe Antwort für unbekannte Kennung und falsches Passwort.
+/// Ins Audit-Log kommen nur Fehlversuche für bestehende Admins (sonst könnten Fremde das begrenzte
+/// Protokoll mit erfundenen Kennungen füllen); alle stehen im Server-Log. Das Schreiben läuft nach
+/// der Antwort, damit die Laufzeit nicht verrät, ob die Kennung existiert.
+fn login_failed(app: &App, ip: &str, uid: &str, known: bool, why: &'static str) -> E {
     ip_failed(app, ip);
-    let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-    st.audit(uid, ip, "login.failed", why);
     tracing::warn!(user = uid, ip, why, "Admin-Anmeldung fehlgeschlagen");
-    E(StatusCode::UNAUTHORIZED, "Anmeldung fehlgeschlagen: Kennung oder Passwort stimmt nicht.".into())
+    if known {
+        pw_table(app, true).lock().unwrap_or_else(|e| e.into_inner()).hit(uid);
+        let (app, ip, uid) = (app.clone(), ip.to_string(), uid.to_string());
+        tokio::spawn(async move { app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).audit(&uid, &ip, db::AUDIT_FAILED, why) });
+    } else if !uid.is_empty() && uid.len() <= 64 {
+        pw_table(app, false).lock().unwrap_or_else(|e| e.into_inner()).hit(uid);
+    }
+    E(StatusCode::UNAUTHORIZED, LOGIN_FAILED.into())
 }
 
+/// Sperre nach Fehlversuchen beim **zweiten Faktor** (dafür braucht man schon das Passwort).
 fn locked(cred_locked_until: i64) -> Option<E> {
     (cred_locked_until > now()).then(|| {
         let mins = ((cred_locked_until - now()) as f64 / 60.0).ceil().max(1.0) as i64;
@@ -385,22 +550,23 @@ async fn login(State(app): State<App>, h: HeaderMap, Json(req): Json<LoginReq>) 
     }
     let uid = req.user.trim().to_lowercase();
     if req.password.len() > 1024 || uid.len() > 64 {
-        return Err(login_failed(&app, &ip, &uid, "Eingabe zu lang"));
+        return Err(login_failed(&app, &ip, &uid, false, "Eingabe zu lang"));
     }
     let cred = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).admin_cred(&uid)?;
+    // Keine Kontosperre in Schritt 1 (die ließe sich von Fremden auslösen und verriete die Kennung),
+    // nur die Bremse – für bestehende und unbekannte Kennungen gleich.
+    let queue = brake(&app, &uid, cred.is_some()).await?;
     let Some(cred) = cred else {
         // Gleiche Arbeit wie bei einem echten Konto, damit die Antwortzeit nichts verrät.
         argon_verify(&app, req.password, auth::DUMMY_HASH.clone()).await?;
-        return Err(login_failed(&app, &ip, &uid, "unbekannte Kennung"));
+        return Err(login_failed(&app, &ip, &uid, false, "unbekannte Kennung"));
     };
-    if let Some(e) = locked(cred.locked_until) {
-        ip_failed(&app, &ip);
-        return Err(e);
-    }
     if !argon_verify(&app, req.password, cred.pw_hash.clone()).await? {
-        let _ = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).admin_login_failed(&cred.user_id);
-        return Err(login_failed(&app, &ip, &uid, "Passwort falsch"));
+        return Err(login_failed(&app, &ip, &uid, true, "Passwort falsch"));
     }
+    drop(queue);
+    // Passwort richtig: Bremse für dieses Konto aufheben (eine Sperre des zweiten Faktors bleibt).
+    pw_table(&app, true).lock().unwrap_or_else(|e| e.into_inner()).reset(&uid);
     let ticket = crate::db::random_token(32);
     let challenge = webauthn::challenge();
     let keys = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).passkeys(&cred.user_id)?;
@@ -410,20 +576,14 @@ async fn login(State(app): State<App>, h: HeaderMap, Json(req): Json<LoginReq>) 
         t.retain(|_, v| v.expires > now_i);
         t.insert(sha256_hex(ticket.as_bytes()), Ticket { user: cred.user_id.clone(), expires: now_i + TICKET_TTL, tries: 0, challenge: challenge.clone() });
     }
-    let passkey = (!keys.is_empty()).then(|| {
-        json!({
-            "challenge": webauthn::b64url(&challenge),
-            "rpId": rp(&h).id,
-            "timeout": 120000,
-            "userVerification": "required",
-            "allowCredentials": keys.iter().map(|k| json!({ "type": "public-key", "id": k.0 })).collect::<Vec<_>>(),
-        })
-    });
-    let mut methods = vec!["totp"];
+    let passkey = (!keys.is_empty()).then(|| assertion_options(&h, &challenge, &keys));
+    // Erst hier (nach richtigem Passwort) verraten: nur Passkey erlaubt?
+    let passkey_only = cred.passkey_only && passkey.is_some();
+    let mut methods = if passkey_only { vec![] } else { vec!["totp"] };
     if passkey.is_some() {
         methods.insert(0, "passkey");
     }
-    Ok(Json(json!({ "ticket": ticket, "methods": methods, "passkey": passkey })).into_response())
+    Ok(Json(json!({ "ticket": ticket, "methods": methods, "passkey": passkey, "passkeyOnly": passkey_only })).into_response())
 }
 
 /// Ticket nachschlagen (ohne es zu verbrauchen). Ungültig/abgelaufen → 401, Schritt 1 wiederholen.
@@ -450,7 +610,7 @@ fn second_factor_failed(app: &App, ip: &str, key: &str, uid: &str, why: &str) ->
     ip_failed(app, ip);
     let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
     let _ = st.admin_login_failed(uid);
-    st.audit(uid, ip, "login.failed", why);
+    st.audit(uid, ip, db::AUDIT_FAILED, why);
     tracing::warn!(user = uid, ip, why, "Admin-Anmeldung (2. Faktor) fehlgeschlagen");
     E(StatusCode::UNAUTHORIZED, format!("{why}."))
 }
@@ -484,6 +644,12 @@ async fn login_totp(State(app): State<App>, h: HeaderMap, Json(req): Json<TotpRe
     let cred = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).admin_cred(&uid)?.ok_or_else(|| E(StatusCode::UNAUTHORIZED, "Zugang nicht mehr vorhanden".into()))?;
     if let Some(e) = locked(cred.locked_until) {
         return Err(e);
+    }
+    // „Nur Passkey“: Code wird gar nicht erst geprüft (das Ticket beweist schon das Passwort, der Hinweis
+    // verrät also nichts Neues). Zählt nicht als Fehlversuch – es wird nichts geraten.
+    if passkey_only_active(&app, &uid)? {
+        tracing::warn!(user = uid, ip, "Admin-Anmeldung per Code abgelehnt (nur Passkey)");
+        return Err(E(StatusCode::FORBIDDEN, PASSKEY_ONLY_LOGIN.into()));
     }
     let Some(step) = auth::verify_totp(&cred.totp_secret, &req.code, cred.totp_last, now()) else {
         return Err(second_factor_failed(&app, &ip, &key, &uid, "Code stimmt nicht – jeder Code gilt nur einmal, ggf. den nächsten abwarten"));
@@ -556,7 +722,7 @@ async fn passkeys_list(State(app): State<App>, h: HeaderMap) -> R {
 
 /// Optionen für `navigator.credentials.create()`.
 async fn passkey_options(State(app): State<App>, h: HeaderMap) -> R {
-    let c = ctx(&app, &h)?;
+    let c = ctx_fresh(&app, &h)?;
     let challenge = webauthn::challenge();
     {
         let mut r = app.admin.reg.lock().unwrap_or_else(|e| e.into_inner());
@@ -600,7 +766,7 @@ struct PasskeyAdd {
 }
 
 async fn passkey_add(State(app): State<App>, h: HeaderMap, Json(req): Json<PasskeyAdd>) -> R {
-    let c = ctx(&app, &h)?;
+    let c = ctx_fresh(&app, &h)?;
     let challenge = app.admin.reg.lock().unwrap_or_else(|e| e.into_inner()).remove(&c.sid).filter(|v| v.1 > Instant::now()).map(|v| v.0);
     let Some(challenge) = challenge else { return Err(bad("Einrichtung abgelaufen – bitte erneut starten")) };
     let dec = |s: &str| webauthn::b64url_decode(s).ok_or_else(|| bad("Passkey-Antwort nicht lesbar"));
@@ -615,12 +781,168 @@ async fn passkey_add(State(app): State<App>, h: HeaderMap, Json(req): Json<Passk
 }
 
 async fn passkey_remove(State(app): State<App>, h: HeaderMap, Path(id): Path<String>) -> R {
-    let c = ctx(&app, &h)?;
-    if !app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).remove_passkey(&c.user.id, &id)? {
-        return Err(not_found("Passkey nicht gefunden"));
+    let c = ctx_fresh(&app, &h)?;
+    // Den letzten Passkey bei „Nur Passkey“ nicht entfernen (verweigern statt still ausschalten:
+    // der Schutz wird nie unbemerkt schwächer, und aussperren kann man sich so nicht).
+    match app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).remove_passkey(&c.user.id, &id)? {
+        db::PasskeyRemoval::Removed => {}
+        db::PasskeyRemoval::NotFound => return Err(not_found("Passkey nicht gefunden")),
+        db::PasskeyRemoval::LastWithPasskeyOnly => {
+            return Err(conflict("Das ist der letzte Passkey, und „Anmeldung nur mit Passkey“ ist eingeschaltet – zuerst den Schalter ausschalten."));
+        }
     }
     audit(&app, &c, "passkey.remove", &id);
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn passkey_only_get(State(app): State<App>, h: HeaderMap) -> R {
+    let c = ctx(&app, &h)?;
+    Ok(Json(json!({ "on": passkey_only_active(&app, &c.user.id)? })).into_response())
+}
+
+#[derive(Deserialize)]
+struct PasskeyOnlyReq {
+    on: bool,
+}
+
+/// „Anmeldung nur mit Passkey“ schalten (kritisch: frische Bestätigung nötig).
+async fn passkey_only_set(State(app): State<App>, h: HeaderMap, Json(req): Json<PasskeyOnlyReq>) -> R {
+    let c = ctx_fresh(&app, &h)?;
+    if !app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).set_passkey_only(&c.user.id, req.on)? {
+        return Err(conflict(if req.on { "Zuerst einen Passkey hinzufügen." } else { "Zugang nicht gefunden" }));
+    }
+    audit(&app, &c, "passkey.only", if req.on { "an" } else { "aus" });
+    Ok(Json(json!({ "on": req.on })).into_response())
+}
+
+/// WebAuthn-Optionen für `navigator.credentials.get()` zu einer Challenge.
+fn assertion_options(h: &HeaderMap, challenge: &[u8], keys: &[(String, String, i64, Option<i64>)]) -> Value {
+    json!({
+        "challenge": webauthn::b64url(challenge),
+        "rpId": rp(h).id,
+        "timeout": 120000,
+        "userVerification": "required",
+        "allowCredentials": keys.iter().map(|k| json!({ "type": "public-key", "id": k.0 })).collect::<Vec<_>>(),
+    })
+}
+
+/// Stand der Bestätigung: `{fresh, until, methods, passkeyOnly}`.
+async fn reauth_state(State(app): State<App>, h: HeaderMap) -> R {
+    let c = ctx(&app, &h)?;
+    let has_keys = !app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).passkeys(&c.user.id)?.is_empty();
+    let only = passkey_only_active(&app, &c.user.id)?;
+    let mut methods = if only { vec![] } else { vec!["totp"] };
+    if has_keys {
+        methods.insert(0, "passkey");
+    }
+    Ok(Json(json!({ "fresh": fresh(&c).is_ok(), "until": c.auth_at + REAUTH_WINDOW, "methods": methods, "passkeyOnly": only })).into_response())
+}
+
+/// 204, wenn die Bestätigung noch mindestens eine Minute gilt, sonst 403 `reauth_required`.
+/// Die UI fragt das vor Downloads per Link ab (dort kann sie keinen Dialog dazwischenschalten).
+async fn reauth_check(State(app): State<App>, h: HeaderMap) -> R {
+    let c = ctx(&app, &h)?;
+    fresh_for(&c, 60)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Optionen für die Bestätigung: Methoden und ggf. eine Passkey-Challenge (an die Sitzung gebunden).
+async fn reauth_options(State(app): State<App>, h: HeaderMap) -> R {
+    let c = ctx(&app, &h)?;
+    let keys = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).passkeys(&c.user.id)?;
+    let only = passkey_only_active(&app, &c.user.id)?;
+    let passkey = (!keys.is_empty()).then(|| {
+        let challenge = webauthn::challenge();
+        let mut r = app.admin.reauth.lock().unwrap_or_else(|e| e.into_inner());
+        let now_i = Instant::now();
+        r.retain(|_, v| v.1 > now_i);
+        r.insert(c.sid.clone(), (challenge.clone(), now_i + TICKET_TTL));
+        assertion_options(&h, &challenge, &keys)
+    });
+    let mut methods = if only { vec![] } else { vec!["totp"] };
+    if passkey.is_some() {
+        methods.insert(0, "passkey");
+    }
+    Ok(Json(json!({ "methods": methods, "passkey": passkey, "passkeyOnly": only })).into_response())
+}
+
+#[derive(Deserialize)]
+struct ReauthReq {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    code: String,
+    credential: Option<Assertion>,
+}
+
+const REAUTH_FAILED: &str = "Passwort oder Code stimmt nicht.";
+
+/// Fehlversuch bei der Bestätigung: gleiche Bremsen wie der zweite Faktor beim Login (IP-Bremse,
+/// eskalierende Kontosperre, Audit). Kein 401 – die Sitzung bleibt gültig.
+fn reauth_failed(app: &App, c: &Ctx, why: &str, msg: &str) -> E {
+    ip_failed(app, &c.ip);
+    let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = st.admin_login_failed(&c.user.id);
+    st.audit(&c.user.id, &c.ip, db::AUDIT_FAILED, &format!("Bestätigung: {why}"));
+    tracing::warn!(user = c.user.id, ip = c.ip, why, "Admin-Bestätigung fehlgeschlagen");
+    E(StatusCode::BAD_REQUEST, msg.into())
+}
+
+/// Erneute Bestätigung: Passwort + Code oder Passkey (bei „Nur Passkey“ nur Passkey).
+async fn reauth(State(app): State<App>, h: HeaderMap, Json(req): Json<ReauthReq>) -> R {
+    let c = ctx(&app, &h)?;
+    let token = cookie_token(&h).ok_or_else(|| E(StatusCode::UNAUTHORIZED, "Bitte anmelden".into()))?;
+    if ip_blocked(&app, &c.ip) {
+        return Err(E(StatusCode::TOO_MANY_REQUESTS, "Zu viele Fehlversuche – bitte später erneut versuchen".into()));
+    }
+    let uid = c.user.id.clone();
+    let cred = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).admin_cred(&uid)?.ok_or_else(|| E(StatusCode::UNAUTHORIZED, "Bitte anmelden".into()))?;
+    if let Some(e) = locked(cred.locked_until) {
+        return Err(e);
+    }
+    let how = if let Some(a) = &req.credential {
+        let challenge = app.admin.reauth.lock().unwrap_or_else(|e| e.into_inner()).remove(&c.sid).filter(|v| v.1 > Instant::now()).map(|v| v.0);
+        let Some(challenge) = challenge else { return Err(bad("Bestätigung abgelaufen – bitte erneut starten")) };
+        let pk = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).passkey(&uid, &a.id)?;
+        let Some((cose, count)) = pk else {
+            return Err(reauth_failed(&app, &c, "fremder Passkey", "Dieser Passkey gehört nicht zu deinem Zugang."));
+        };
+        let dec = |s: &str| webauthn::b64url_decode(s).ok_or_else(|| bad("Passkey-Antwort nicht lesbar"));
+        let (cd, ad, sig) = (dec(&a.response.client_data)?, dec(&a.response.auth_data)?, dec(&a.response.signature)?);
+        let new_count = match webauthn::verify(&cose, count, &cd, &ad, &sig, &challenge, &rp(&h)) {
+            Ok(n) => n,
+            Err(e) => return Err(reauth_failed(&app, &c, &format!("Passkey abgelehnt: {e}"), &format!("Passkey abgelehnt: {e}"))),
+        };
+        let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
+        st.passkey_used(&a.id, new_count)?;
+        st.admin_reauth_ok(&uid, None)?;
+        "Passkey"
+    } else {
+        if passkey_only_active(&app, &uid)? {
+            return Err(E(StatusCode::FORBIDDEN, "Für diesen Zugang ist nur die Bestätigung mit Passkey erlaubt.".into()));
+        }
+        if req.password.is_empty() || req.code.trim().is_empty() {
+            return Err(bad("Passwort und Code eingeben."));
+        }
+        if req.password.len() > 1024 {
+            return Err(reauth_failed(&app, &c, "Eingabe zu lang", REAUTH_FAILED));
+        }
+        // Beides prüfen und nur gemeinsam beantworten: wer nur die Sitzung hat, erfährt nicht,
+        // ob das Passwort allein stimmt. Der Code wird erst verbraucht, wenn auch das Passwort passt.
+        let pw_ok = argon_verify(&app, req.password, cred.pw_hash.clone()).await?;
+        let step = auth::verify_totp(&cred.totp_secret, &req.code, cred.totp_last, now());
+        let (true, Some(step)) = (pw_ok, step) else {
+            let why = if pw_ok { "Code falsch" } else { "Passwort falsch" };
+            return Err(reauth_failed(&app, &c, why, REAUTH_FAILED));
+        };
+        if !app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).admin_reauth_ok(&uid, Some(step))? {
+            return Err(reauth_failed(&app, &c, "Code schon benutzt", "Code wurde gerade schon benutzt – den nächsten abwarten."));
+        }
+        "Code"
+    };
+    app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).confirm_session(&token)?;
+    audit(&app, &c, "reauth", format!("[{how}]"));
+    Ok(Json(json!({ "until": now() + REAUTH_WINDOW })).into_response())
 }
 
 async fn logout(State(app): State<App>, h: HeaderMap) -> R {
@@ -728,7 +1050,7 @@ async fn sessions(State(app): State<App>, h: HeaderMap) -> R {
 }
 
 async fn end_others(State(app): State<App>, h: HeaderMap) -> R {
-    let c = ctx(&app, &h)?;
+    let c = ctx_fresh(&app, &h)?;
     let n = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).end_sessions(&c.user.id, Some(&c.sid))?;
     audit(&app, &c, "sessions.end", format!("{n} beendet"));
     Ok(Json(json!({ "ended": n })).into_response())
@@ -738,16 +1060,14 @@ async fn end_others(State(app): State<App>, h: HeaderMap) -> R {
 
 async fn overview(State(app): State<App>, h: HeaderMap) -> R {
     ctx(&app, &h)?;
-    let (stats, db_bytes, admins, attention, auto) = {
-        let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-        let admins: Vec<Value> =
-            st.admins()?.into_iter().map(|(u, c, l)| json!({ "user": u, "created": c, "lastLogin": l })).collect();
-        (st.stats()?, st.db_bytes(), admins, st.attention()?, crate::backup::Settings::load(&st).auto)
-    };
-    let list = {
-        let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-        crate::backup::list_labeled(&st, &backups::dir(&app))
-    };
+    let (stats, db_bytes, admins, attention, auto, list) = crate::hub::heavy(|| {
+        app.hub.read(|st| -> anyhow::Result<_> {
+            let admins: Vec<Value> =
+                st.admins()?.into_iter().map(|(u, c, l)| json!({ "user": u, "created": c, "lastLogin": l })).collect();
+            let list = crate::backup::list_labeled(st, &backups::dir(&app));
+            Ok((st.stats()?, st.db_bytes(), admins, st.attention()?, crate::backup::Settings::load(st).auto, list))
+        })
+    })?;
     let backup = json!({
         "auto": auto,
         "count": list.len(),
@@ -807,7 +1127,7 @@ async fn audit_list(State(app): State<App>, h: HeaderMap, Query(q): Query<Before
         q: q.q.filter(|s| !s.is_empty()).map(|s| s.chars().take(100).collect()),
         since: q.since,
     };
-    Ok(Json(app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).audit_log(q.before, 100, &f)?).into_response())
+    Ok(Json(app.hub.read(|st| st.audit_log(q.before, 100, &f))?).into_response())
 }
 
 // ── Personen & Geräte ────────────────────────────────────────────────
@@ -815,7 +1135,10 @@ async fn audit_list(State(app): State<App>, h: HeaderMap, Query(q): Query<Before
 async fn users(State(app): State<App>, h: HeaderMap) -> R {
     ctx(&app, &h)?;
     let online: Vec<Value> = app.hub.online(None);
-    let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
+    app.hub.read(|st| users_json(st, &online))
+}
+
+fn users_json(st: &db::Store, online: &[Value]) -> R {
     let admins: Vec<String> = st.admins()?.into_iter().map(|a| a.0).collect();
     let services: Vec<String> = st.services()?.into_iter().map(|u| u.id).collect();
     let mut out = Vec::new();
@@ -911,7 +1234,7 @@ struct InviteReq {
 }
 
 async fn user_invite(State(app): State<App>, h: HeaderMap, Path(id): Path<String>, Json(req): Json<InviteReq>) -> R {
-    let c = ctx(&app, &h)?;
+    let c = ctx_fresh(&app, &h)?;
     let hours = req.hours.unwrap_or(72).clamp(1, 24 * 30);
     let code = {
         let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -996,13 +1319,14 @@ async fn devices_cleanup(State(app): State<App>, h: HeaderMap, Json(req): Json<C
 async fn services(State(app): State<App>, h: HeaderMap) -> R {
     ctx(&app, &h)?;
     let feeds = app.feeds.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = Vec::new();
-    for u in st.services()? {
-        out.push(json!({ "id": u.id, "name": u.name, "color": u.color, "spaces": st.spaces_of(&u.id)?,
-            "tokens": st.devices(&u.id)?, "feeds": feeds.get(&u.id).copied().unwrap_or(0) }));
-    }
-    Ok(Json(out).into_response())
+    app.hub.read(|st| {
+        let mut out = Vec::new();
+        for u in st.services()? {
+            out.push(json!({ "id": u.id, "name": u.name, "color": u.color, "spaces": st.spaces_of(&u.id)?,
+                "tokens": st.devices(&u.id)?, "feeds": feeds.get(&u.id).copied().unwrap_or(0) }));
+        }
+        Ok(Json(out).into_response())
+    })
 }
 
 #[derive(Deserialize)]
@@ -1015,7 +1339,7 @@ struct ServiceAdd {
 
 /// Dienst anlegen, Vaults mit „Lesen“ zuweisen und den Token einmalig zurückgeben.
 async fn service_add(State(app): State<App>, h: HeaderMap, Json(req): Json<ServiceAdd>) -> R {
-    let c = ctx(&app, &h)?;
+    let c = ctx_fresh(&app, &h)?;
     let id = req.id.trim().to_lowercase();
     let name = clean_name(&req.name)?;
     for s in &req.spaces {
@@ -1039,7 +1363,7 @@ async fn service_add(State(app): State<App>, h: HeaderMap, Json(req): Json<Servi
 
 /// Neuen Token ausstellen, alle alten sperren (offene Feeds enden spätestens nach einer Minute).
 async fn service_token(State(app): State<App>, h: HeaderMap, Path(id): Path<String>) -> R {
-    let c = ctx(&app, &h)?;
+    let c = ctx_fresh(&app, &h)?;
     let token = {
         let mut st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
         let u = st.user(&id)?.ok_or_else(|| not_found("Dienst nicht gefunden"))?;
@@ -1054,7 +1378,7 @@ async fn service_token(State(app): State<App>, h: HeaderMap, Path(id): Path<Stri
 
 /// Bestehende Person (z. B. die alte Lernplattform-Person) als Dienst übernehmen – Tokens bleiben gültig.
 async fn user_to_service(State(app): State<App>, h: HeaderMap, Path(id): Path<String>) -> R {
-    let c = ctx(&app, &h)?;
+    let c = ctx_fresh(&app, &h)?;
     if id == c.user.id {
         return Err(bad("Das eigene Konto kann kein Dienst werden"));
     }
@@ -1099,10 +1423,7 @@ async fn stats(State(app): State<App>, h: HeaderMap, Query(q): Query<StatsQ>) ->
         let first = minutes.first().map(|p| p.ts).unwrap_or(now);
         let mut pts: Vec<crate::metrics::Point> = app
             .hub
-            .store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .metrics_hours(since / 3600 * 3600)?
+            .read(|st| st.metrics_hours(since / 3600 * 3600))?
             .into_iter()
             // nur Stunden, die ganz im Zeitraum liegen und vor der ersten Minute im RAM enden
             .filter(|p| p.ts >= since && p.ts + 3600 <= first)
@@ -1110,7 +1431,7 @@ async fn stats(State(app): State<App>, h: HeaderMap, Query(q): Query<StatsQ>) ->
         pts.extend(minutes);
         (crate::metrics::downsample(pts, 360), 60)
     } else {
-        let mut hours = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).metrics_hours(since / 3600 * 3600)?;
+        let mut hours = app.hub.read(|st| st.metrics_hours(since / 3600 * 3600))?;
         let cur = crate::metrics::Point { dur: (now - now / 3600 * 3600).max(60), ..m.current_hour() };
         hours.retain(|p| p.ts != cur.ts);
         hours.push(cur);
@@ -1123,7 +1444,7 @@ async fn stats(State(app): State<App>, h: HeaderMap, Query(q): Query<StatsQ>) ->
     }
     let mut who = crate::metrics::Point::default();
     {
-        let hours = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).metrics_hours(since / 3600 * 3600)?;
+        let hours = app.hub.read(|st| st.metrics_hours(since / 3600 * 3600))?;
         let cur = m.current_hour();
         for p in hours.iter().filter(|p| p.ts != cur.ts).chain(std::iter::once(&cur)) {
             crate::metrics::merge(&mut who, p);
@@ -1135,7 +1456,7 @@ async fn stats(State(app): State<App>, h: HeaderMap, Query(q): Query<StatsQ>) ->
         v.into_iter().map(|(id, n)| json!({ "id": id, "updates": n })).collect::<Vec<_>>()
     };
     // Zuletzt geänderte Dateien mit Pfad
-    let recent_rows = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).recent_docs(20)?;
+    let recent_rows = app.hub.read(|st| st.recent_docs(20))?;
     let mut paths: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut recent = Vec::new();
     for (space, doc, updated) in recent_rows {
@@ -1169,30 +1490,30 @@ fn check_space(app: &App, space: &str) -> Result<(), E> {
     if !codec::valid_id(space) {
         return Err(bad("Space-Kennung ungültig"));
     }
-    let exists = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).spaces()?.iter().any(|s| s.0 == space);
+    let exists = app.hub.read(|st| st.spaces())?.iter().any(|s| s.0 == space);
     if exists { Ok(()) } else { Err(not_found("Space nicht gefunden")) }
 }
 
 async fn spaces(State(app): State<App>, h: HeaderMap) -> R {
     ctx(&app, &h)?;
-    let mut out = Vec::new();
-    let all = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).spaces()?;
-    for (id, name, seq, _) in all {
-        let online = app.hub.online(Some(&id)).len();
-        let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-        let members: Vec<Value> = st
-            .members(&id)?
-            .into_iter()
-            .map(|m| json!({ "id": m["id"], "name": m["name"], "color": m["color"], "role": m["role"], "service": m["service"] }))
-            .collect();
-        let e2ee = match st.space_e2ee(&id)?.as_deref() {
-            None => "off",
-            Some(crate::db::E2EE_PENDING) => "pending",
-            Some(_) => "on",
-        };
-        out.push(json!({ "id": id, "name": name, "seq": seq, "members": members, "stats": st.space_stats(&id)?, "online": online, "e2ee": e2ee }));
-    }
-    Ok(Json(out).into_response())
+    app.hub.read(|st| {
+        let mut out = Vec::new();
+        for (id, name, seq, _) in st.spaces()? {
+            let online = app.hub.online(Some(&id)).len();
+            let members: Vec<Value> = st
+                .members(&id)?
+                .into_iter()
+                .map(|m| json!({ "id": m["id"], "name": m["name"], "color": m["color"], "role": m["role"], "service": m["service"] }))
+                .collect();
+            let e2ee = match st.space_e2ee(&id)?.as_deref() {
+                None => "off",
+                Some(crate::db::E2EE_PENDING) => "pending",
+                Some(_) => "on",
+            };
+            out.push(json!({ "id": id, "name": name, "seq": seq, "members": members, "stats": st.space_stats(&id)?, "online": online, "e2ee": e2ee }));
+        }
+        Ok(Json(out).into_response())
+    })
 }
 
 #[derive(Deserialize)]
@@ -1246,9 +1567,12 @@ async fn space_delete(State(app): State<App>, h: HeaderMap, Path(space): Path<St
     if req.confirm != space {
         return Err(bad("Zur Bestätigung die Kennung des Space eingeben"));
     }
-    let n = app.hub.kick_where(|k| k.spaces.contains_key(&space));
+    let mut n = app.hub.kick_where(|k| k.has_space(&space));
     app.hub.drop_space(&space);
     app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).delete_space(&space)?;
+    // Was sich zwischen Trennen und Löschen neu verbunden hat und noch einmal geladen wurde
+    n += app.hub.kick_where(|k| k.has_space(&space));
+    app.hub.drop_space(&space);
     // Anhänge bleiben liegen: ältere Sicherungen dieses Vaults brauchen sie zum Wiederherstellen/Exportieren.
     audit(&app, &c, "space.delete", format!("{space} ({n} Verbindungen getrennt)"));
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -1297,7 +1621,7 @@ fn entry(app: &App, space: &str, doc: &str) -> Result<Entry, E> {
     if !codec::valid_id(doc) || doc == vault::INDEX {
         return Err(bad("Datei-Kennung ungültig"));
     }
-    read_index(app, space)?.into_iter().find(|e| e.id == doc).ok_or_else(|| not_found("Datei nicht gefunden"))
+    app.hub.read_doc(&index_name(space), |d| vault::read_entry(d, doc))?.ok_or_else(|| not_found("Datei nicht gefunden"))
 }
 
 async fn files(State(app): State<App>, h: HeaderMap, Path(space): Path<String>) -> R {
@@ -1444,7 +1768,7 @@ async fn upload(State(app): State<App>, h: HeaderMap, Path(space): Path<String>,
     let c = ctx(&app, &h)?;
     check_space(&app, &space)?;
     // Vor dem Speichern prüfen: in einem verschlüsselten Vault darf kein Klartext-Anhang landen.
-    if app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).space_e2ee(&space)?.is_some() {
+    if app.hub.read(|st| st.space_e2ee(&space))?.is_some() {
         return Err(HubError::E2ee.into());
     }
     let path = q.path.trim().to_string();
@@ -1682,19 +2006,22 @@ async fn search(State(app): State<App>, h: HeaderMap, Path(space): Path<String>,
     if needle.chars().count() < 2 || needle.len() > 200 {
         return Err(bad("Suchbegriff: 2–200 Zeichen"));
     }
-    let mut hits = Vec::new();
-    'files: for e in read_index(&app, &space)?.into_iter().filter(|e| !e.del && e.kind == "md") {
-        let text = app.hub.read_doc(&format!("{space}/{}", e.id), vault::read_text)?;
-        for (i, line) in text.lines().enumerate() {
-            if line.to_lowercase().contains(&needle) {
-                let snippet: String = line.chars().take(240).collect();
-                hits.push(json!({ "id": e.id, "path": e.path, "line": i + 1, "text": snippet }));
-                if hits.len() >= 200 {
-                    break 'files;
+    let hits = crate::hub::heavy(|| -> Result<Vec<Value>, E> {
+        let mut hits = Vec::new();
+        for e in read_index(&app, &space)?.into_iter().filter(|e| !e.del && e.kind == "md") {
+            let text = app.hub.read_doc(&format!("{space}/{}", e.id), vault::read_text)?;
+            for (i, line) in text.lines().enumerate() {
+                if line.to_lowercase().contains(&needle) {
+                    let snippet: String = line.chars().take(240).collect();
+                    hits.push(json!({ "id": e.id, "path": e.path, "line": i + 1, "text": snippet }));
+                    if hits.len() >= 200 {
+                        return Ok(hits);
+                    }
                 }
             }
         }
-    }
+        Ok(hits)
+    })?;
     Ok(Json(hits).into_response())
 }
 
@@ -1702,17 +2029,14 @@ async fn history_list(State(app): State<App>, h: HeaderMap, Path((space, doc)): 
     ctx(&app, &h)?;
     check_space(&app, &space)?;
     entry(&app, &space, &doc)?;
-    let list = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).snapshots(&format!("{space}/{doc}"))?;
+    let list = app.hub.read(|st| st.snapshots(&format!("{space}/{doc}")))?;
     Ok(Json(list.into_iter().map(|(ts, size)| json!({ "ts": ts, "size": size })).collect::<Vec<_>>()).into_response())
 }
 
 fn snapshot_doc(app: &App, space: &str, doc: &str, ts: i64) -> Result<yrs::Doc, E> {
     let data = app
         .hub
-        .store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .snapshot(&format!("{space}/{doc}"), ts)?
+        .read(|st| st.snapshot(&format!("{space}/{doc}"), ts))?
         .ok_or_else(|| not_found("Version nicht gefunden"))?;
     vault::doc_from_state(&data).ok_or_else(|| E(StatusCode::INTERNAL_SERVER_ERROR, "Version defekt".into()))
 }
@@ -1739,4 +2063,353 @@ async fn history_restore(State(app): State<App>, h: HeaderMap, Path((space, doc,
     })?;
     audit(&app, &c, "file.restore", format!("{space}: {} (Stand {ts})", e.path));
     Ok(Json(json!({ "version": vault::text_version(&text) })).into_response())
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    /// Festes TOTP-Geheimnis, damit die Tests gültige Codes erzeugen können.
+    const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    const PW: &str = "richtiges-passwort-123";
+
+    fn app() -> (App, Router) {
+        let st = crate::db::Store::open(std::path::Path::new(":memory:")).unwrap();
+        st.add_user("chef", "Chef", None).unwrap();
+        let mut st = st;
+        let code = st.create_admin_setup("chef").unwrap();
+        st.admin_setup_stage(&code, &auth::hash_password(PW).unwrap(), SECRET).unwrap();
+        st.admin_setup_finish(&code, 1).unwrap();
+        let hub = crate::hub::Hub::new(st, crate::hub::Config::default());
+        let app = App::new(hub, std::env::temp_dir().join("tandem-admin-test-blobs"));
+        (app.clone(), crate::server::router(app))
+    }
+
+    async fn login(r: &Router, peer: &str, user: &str, pw: &str, extra: &[(&str, &str)]) -> (StatusCode, Value) {
+        let mut b = axum::http::Request::builder()
+            .method("POST")
+            .uri("/admin/api/login")
+            .header("content-type", "application/json")
+            .header("x-tandem-admin", "1");
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
+        let mut req = b.body(Body::from(json!({ "user": user, "password": pw }).to_string())).unwrap();
+        req.extensions_mut().insert(ConnectInfo(format!("{peer}:5000").parse::<SocketAddr>().unwrap()));
+        let res = r.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    fn failed_audits(app: &App) -> Vec<String> {
+        let st = app.hub.store.lock().unwrap();
+        let f = db::AuditFilter { action: Some(db::AUDIT_FAILED.into()), ..Default::default() };
+        st.audit_log(None, 500, &f).unwrap().iter().map(|e| e["user"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// M2: Viele falsche Passwörter sperren das Konto nicht; unbekannte Kennung und bestehendes Konto
+    /// antworten gleich (auch gebremst). L2: nur Fehlversuche bestehender Konten im Audit-Log.
+    #[tokio::test]
+    async fn keine_dauersperre_gleiche_antwort() {
+        let (app, r) = app();
+        let mut answers = Vec::new();
+        for i in 0..7 {
+            // jede Anfrage von einer anderen IP (die IP-Bremse ist nicht Gegenstand dieses Tests)
+            answers.push(login(&r, &format!("198.51.100.{i}"), "chef", "falsch-falsch-falsch", &[]).await);
+            answers.push(login(&r, &format!("198.51.100.{}", 100 + i), "niemand", "falsch-falsch-falsch", &[]).await);
+        }
+        let first = answers[0].clone();
+        assert_eq!(first.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(first.1["error"], LOGIN_FAILED);
+        assert!(answers.iter().all(|a| *a == first), "alle Antworten gleich (Status und Text): {answers:?}");
+        // Konto ist gebremst, aber nicht gesperrt: richtiges Passwort → Ticket
+        let t0 = Instant::now();
+        let (s, b) = login(&r, "198.51.100.200", "chef", "richtiges-passwort-123", &[]).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert!(b["ticket"].as_str().is_some_and(|t| t.len() == 64));
+        assert!(t0.elapsed() >= PW_BRAKE, "gebremst");
+        // Danach ist die Bremse aufgehoben
+        let t0 = Instant::now();
+        assert_eq!(login(&r, "198.51.100.201", "chef", "richtiges-passwort-123", &[]).await.0, StatusCode::OK);
+        assert!(t0.elapsed() < PW_BRAKE, "nicht mehr gebremst");
+        assert_eq!(app.hub.store.lock().unwrap().admin_cred("chef").unwrap().unwrap().locked_until, 0, "keine Kontosperre");
+        // Audit-Log: Fehlversuche nur für das bestehende Konto (asynchron geschrieben)
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let users = failed_audits(&app);
+        assert_eq!(users.iter().filter(|u| *u == "chef").count(), 7);
+        assert!(!users.iter().any(|u| u == "niemand"), "unbekannte Kennungen nicht im Audit-Log");
+    }
+
+    /// M1 + L1: Ohne vertrauten Proxy zählt die Verbindungsadresse – wechselnde Header helfen nicht
+    /// gegen die IP-Bremse, und die Fehlertabelle hat nur einen Eintrag (die echte IP).
+    #[tokio::test]
+    async fn ip_bremse_nicht_per_header_umgehbar() {
+        let (app, r) = app();
+        for i in 0..IP_MAX_FAILS {
+            let fake = format!("203.0.113.{i}");
+            let (s, _) = login(&r, "192.0.2.10", &format!("x{i}"), "falsch", &[("cf-connecting-ip", &fake), ("x-forwarded-for", &fake), ("x-tandem-client-ip", &fake)]).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED);
+        }
+        let (s, _) = login(&r, "192.0.2.10", "y", "falsch", &[("cf-connecting-ip", "203.0.113.99")]).await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "IP-Bremse greift trotz gefälschter Header");
+        assert_eq!(app.admin.fails.lock().unwrap().len(), 1, "nur die echte IP als Schlüssel");
+        assert_eq!(app.admin.fails.lock().unwrap().count("192.0.2.10"), IP_MAX_FAILS);
+        // Eine andere Verbindung ist davon nicht betroffen
+        assert_eq!(login(&r, "192.0.2.11", "chef", "richtiges-passwort-123", &[]).await.0, StatusCode::OK);
+    }
+
+    // ── L4/L5 ────────────────────────────────────────────────────────
+
+    /// Anfrage mit optionalem Sitzungs-Cookie; liefert Status, JSON und ein neu gesetztes Sitzungs-Token.
+    async fn call(r: &Router, method: &str, uri: &str, cookie: Option<&str>, body: Option<Value>) -> (StatusCode, Value, Option<String>) {
+        let mut b = axum::http::Request::builder().method(method).uri(uri).header("x-tandem-admin", "1").header("content-type", "application/json");
+        if let Some(c) = cookie {
+            b = b.header(header::COOKIE, format!("{COOKIE}={c}"));
+        }
+        let mut req = b.body(Body::from(body.map(|v| v.to_string()).unwrap_or_default())).unwrap();
+        req.extensions_mut().insert(ConnectInfo("192.0.2.50:5000".parse::<SocketAddr>().unwrap()));
+        let res = r.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let tok = res
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix(&format!("{COOKIE}=")))
+            .and_then(|s| s.split(';').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null), tok)
+    }
+
+    /// Code für den Zeitschritt `now + offset` Sekunden.
+    fn code(offset: i64) -> String {
+        auth::totp_code(SECRET, now() + offset)
+    }
+
+    /// Passwort + aktueller Code → Sitzungs-Token.
+    async fn session(r: &Router) -> String {
+        let (s, b, _) = call(r, "POST", "/admin/api/login", None, Some(json!({ "user": "chef", "password": PW }))).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (s, b, tok) = call(r, "POST", "/admin/api/login/totp", None, Some(json!({ "ticket": b["ticket"], "code": code(0) }))).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        tok.expect("Sitzungs-Cookie")
+    }
+
+    /// Letzte Bestätigung aller Sitzungen künstlich zurückdatieren.
+    fn expire_confirmation(app: &App) {
+        app.hub.store.lock().unwrap().conn.execute("UPDATE admin_sessions SET auth_at = auth_at - ?1", [REAUTH_WINDOW + 1]).unwrap();
+    }
+
+    fn add_service(app: &App) {
+        let st = app.hub.store.lock().unwrap();
+        st.add_user("lese", "Lesedienst", None).unwrap();
+        st.make_service("lese").unwrap();
+    }
+
+    /// L5: Kritische Aktionen nur mit frischer Bestätigung; Anmeldung zählt als Bestätigung,
+    /// danach 403 `reauth_required`, nach `POST /reauth` wieder erlaubt; Fehlversuche bremsen.
+    #[tokio::test]
+    async fn kritische_aktionen_brauchen_frische_bestaetigung() {
+        let (app, r) = app();
+        add_service(&app);
+        let tok = session(&r).await;
+        let t = Some(tok.as_str());
+        // Direkt nach der Anmeldung: erlaubt
+        let (s, b, _) = call(&r, "POST", "/admin/api/services/lese/token", t, None).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(call(&r, "GET", "/admin/api/reauth/check", t, None).await.0, StatusCode::NO_CONTENT);
+        // Abgelaufen: alle kritischen Routen → 403 mit Code, unkritische weiter erlaubt
+        expire_confirmation(&app);
+        for (m, u) in [
+            ("POST", "/admin/api/services/lese/token"),
+            ("POST", "/admin/api/passkeys/options"),
+            ("DELETE", "/admin/api/passkeys/xyz"),
+            ("PUT", "/admin/api/passkey-only"),
+            ("POST", "/admin/api/sessions/end-others"),
+            ("POST", "/admin/api/users/chef/invite"),
+            ("POST", "/admin/api/services"),
+            ("POST", "/admin/api/users/lese/service"),
+            ("GET", "/admin/api/backups/tandem-2026-01-01.db/download"),
+            ("GET", "/admin/api/reauth/check"),
+        ] {
+            let body = (m != "GET" && m != "DELETE").then(|| json!({ "on": true, "id": "neu", "name": "Neu" }));
+            let (s, b, _) = call(&r, m, u, t, body).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{m} {u}: {b}");
+            assert_eq!(b["code"], REAUTH_CODE, "{m} {u}: {b}");
+        }
+        assert_eq!(call(&r, "GET", "/admin/api/services", t, None).await.0, StatusCode::OK, "Lesen bleibt erlaubt");
+        let (_, st, _) = call(&r, "GET", "/admin/api/reauth", t, None).await;
+        assert_eq!(st["fresh"], false);
+        assert_eq!(st["methods"], json!(["totp"]));
+        // Falscher Code: 400 (kein 401 – die Sitzung bleibt), zählt als Fehlversuch, Code nicht verbraucht
+        let next = code(30);
+        let wrong = if next == "000000" { "000001" } else { "000000" };
+        let (s, b, _) = call(&r, "POST", "/admin/api/reauth", t, Some(json!({ "password": PW, "code": wrong }))).await;
+        assert_eq!((s, b["error"].as_str()), (StatusCode::BAD_REQUEST, Some(REAUTH_FAILED)));
+        // Falsches Passwort mit richtigem Code: gleiche Antwort, Code bleibt unverbraucht
+        let (s, b, _) = call(&r, "POST", "/admin/api/reauth", t, Some(json!({ "password": "falsch-falsch-falsch", "code": next }))).await;
+        assert_eq!((s, b["error"].as_str()), (StatusCode::BAD_REQUEST, Some(REAUTH_FAILED)));
+        {
+            let st = app.hub.store.lock().unwrap();
+            let failed: i64 = st.conn.query_row("SELECT failed FROM admins WHERE user_id = 'chef'", [], |r| r.get(0)).unwrap();
+            assert_eq!(failed, 2, "Fehlversuche zählen für die Kontosperre");
+        }
+        assert!(failed_audits(&app).iter().filter(|u| *u == "chef").count() >= 2, "Fehlversuche im Audit-Log");
+        // Richtig: bestätigt, Aktion wieder erlaubt
+        let (s, b, _) = call(&r, "POST", "/admin/api/reauth", t, Some(json!({ "password": PW, "code": next }))).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert!(b["until"].as_i64().unwrap() > now());
+        let (s, b, _) = call(&r, "POST", "/admin/api/services/lese/token", t, None).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        // Derselbe Code ein zweites Mal: abgelehnt (Replay)
+        let (s, _, _) = call(&r, "POST", "/admin/api/reauth", t, Some(json!({ "password": PW, "code": next }))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // Ablauf: wieder gesperrt
+        expire_confirmation(&app);
+        assert_eq!(call(&r, "POST", "/admin/api/services/lese/token", t, None).await.0, StatusCode::FORBIDDEN);
+        let audit = app.hub.store.lock().unwrap().audit_log(None, 50, &db::AuditFilter { action: Some("reauth".into()), ..Default::default() }).unwrap();
+        assert_eq!(audit.len(), 1, "erfolgreiche Bestätigung im Audit-Log");
+    }
+
+    /// L5: Nach 5 Fehlversuchen ist auch die Bestätigung gesperrt (wie der zweite Faktor beim Login).
+    #[tokio::test]
+    async fn bestaetigung_sperrt_nach_fehlversuchen() {
+        let (_app, r) = app();
+        let tok = session(&r).await;
+        let t = Some(tok.as_str());
+        for _ in 0..5 {
+            let (s, _, _) = call(&r, "POST", "/admin/api/reauth", t, Some(json!({ "password": "falsch-falsch-falsch", "code": "123456" }))).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+        }
+        let (s, b, _) = call(&r, "POST", "/admin/api/reauth", t, Some(json!({ "password": PW, "code": code(30) }))).await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+        assert!(b["error"].as_str().unwrap().contains(" min"));
+    }
+
+    /// L4: „Nur Passkey“ – einschaltbar nur mit Passkey, TOTP wird bei Anmeldung und Bestätigung
+    /// abgelehnt, der letzte Passkey lässt sich nicht entfernen, `admin setup` setzt zurück.
+    #[tokio::test]
+    async fn nur_passkey() {
+        let (app, r) = app();
+        let tok = session(&r).await;
+        let t = Some(tok.as_str());
+        // Ohne Passkey nicht einschaltbar
+        let (s, b, _) = call(&r, "PUT", "/admin/api/passkey-only", t, Some(json!({ "on": true }))).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        app.hub.store.lock().unwrap().add_passkey("chef", "pk1", "Handy", b"cose", -7, 0).unwrap();
+        let (s, b, _) = call(&r, "PUT", "/admin/api/passkey-only", t, Some(json!({ "on": true }))).await;
+        assert_eq!((s, b["on"].clone()), (StatusCode::OK, json!(true)));
+        assert_eq!(call(&r, "GET", "/admin/api/me", t, None).await.1["passkeyOnly"], true);
+        // Anmeldung: nach richtigem Passwort nur Passkey angeboten, Code abgelehnt
+        let (s, b, _) = call(&r, "POST", "/admin/api/login", None, Some(json!({ "user": "chef", "password": PW }))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(b["methods"], json!(["passkey"]));
+        assert_eq!(b["passkeyOnly"], true);
+        let (s, e, tok2) = call(&r, "POST", "/admin/api/login/totp", None, Some(json!({ "ticket": b["ticket"], "code": code(30) }))).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::FORBIDDEN, Some(PASSKEY_ONLY_LOGIN)));
+        assert!(tok2.is_none(), "keine Sitzung");
+        // Falsches Passwort verrät weiterhin nichts über den Schalter
+        let (s, e, _) = call(&r, "POST", "/admin/api/login", None, Some(json!({ "user": "chef", "password": "falsch-falsch-falsch" }))).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::UNAUTHORIZED, Some(LOGIN_FAILED)));
+        assert!(e.get("passkeyOnly").is_none());
+        // Bestätigung per Passwort + Code nicht erlaubt, nur Passkey angeboten
+        let (_, st, _) = call(&r, "GET", "/admin/api/reauth", t, None).await;
+        assert_eq!(st["methods"], json!(["passkey"]));
+        let (s, _, _) = call(&r, "POST", "/admin/api/reauth", t, Some(json!({ "password": PW, "code": code(30) }))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // Letzten Passkey nicht entfernbar, solange der Schalter an ist
+        let (s, b, _) = call(&r, "DELETE", "/admin/api/passkeys/pk1", t, None).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        // Mit zweitem Passkey geht einer weg, der letzte wieder nicht
+        app.hub.store.lock().unwrap().add_passkey("chef", "pk2", "Schlüssel", b"cose", -7, 0).unwrap();
+        assert_eq!(call(&r, "DELETE", "/admin/api/passkeys/pk2", t, None).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&r, "DELETE", "/admin/api/passkeys/pk1", t, None).await.0, StatusCode::CONFLICT);
+        // Schalter aus → entfernen erlaubt
+        assert_eq!(call(&r, "PUT", "/admin/api/passkey-only", t, Some(json!({ "on": false }))).await.0, StatusCode::OK);
+        assert_eq!(call(&r, "DELETE", "/admin/api/passkeys/pk1", t, None).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&r, "GET", "/admin/api/me", t, None).await.1["passkeyOnly"], false);
+    }
+
+    /// L4-Notfallweg: `admin setup` (CLI) setzt „Nur Passkey“ zurück und entfernt die Passkeys;
+    /// ohne Passkey wirkt ein gesetzter Schalter nicht (kein Aussperren).
+    #[tokio::test]
+    async fn nur_passkey_notfallweg() {
+        let (app, r) = app();
+        {
+            let mut st = app.hub.store.lock().unwrap();
+            st.add_passkey("chef", "pk1", "Handy", b"cose", -7, 0).unwrap();
+            assert!(st.set_passkey_only("chef", true).unwrap());
+            let c = st.create_admin_setup("chef").unwrap();
+            st.admin_setup_stage(&c, &auth::hash_password(PW).unwrap(), SECRET).unwrap();
+            st.admin_setup_finish(&c, 1).unwrap();
+            let cred = st.admin_cred("chef").unwrap().unwrap();
+            assert!(!cred.passkey_only, "Schalter zurückgesetzt");
+            assert!(st.passkeys("chef").unwrap().is_empty());
+            // Schalter gesetzt, aber kein Passkey (z. B. eingespielte Datenbank): wirkt nicht
+            st.conn.execute("UPDATE admins SET passkey_only = 1", []).unwrap();
+        }
+        let tok = session(&r).await;
+        assert_eq!(call(&r, "GET", "/admin/api/me", Some(&tok), None).await.1["passkeyOnly"], false);
+    }
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    fn get(name: &'static str, query: &str, headers: &[(header::HeaderName, &str)]) -> Response {
+        let mut h = HeaderMap::new();
+        for (k, v) in headers {
+            h.insert(k, v.parse().unwrap());
+        }
+        admin_file(h, format!("/admin/{name}{query}").parse().unwrap(), name)
+    }
+
+    async fn body(r: Response) -> Vec<u8> {
+        axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()
+    }
+
+    #[tokio::test]
+    async fn vorkomprimiert_nur_wenn_gewuenscht() {
+        let hd = |r: &Response, k: header::HeaderName| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
+        if ui::ADMIN_BG_WASM.is_empty() {
+            return; // mit TANDEM_SKIP_ADMIN_UI gebaut
+        }
+        let plain = get("admin_bg.wasm", "", &[]);
+        assert_eq!(hd(&plain, header::CONTENT_ENCODING), None);
+        assert_eq!(hd(&plain, header::VARY).as_deref(), Some("accept-encoding"));
+        let tag = hd(&plain, header::ETAG).unwrap();
+        assert_eq!(body(plain).await, ui::ADMIN_BG_WASM);
+        for no in ["gzip, deflate", "br;q=0, gzip", "br;Q=0", "BR ; Q=0.000 , gzip", "*"] {
+            assert_eq!(hd(&get("admin_bg.wasm", "", &[(header::ACCEPT_ENCODING, no)]), header::CONTENT_ENCODING), None, "{no}");
+        }
+        let br = get("admin_bg.wasm", "", &[(header::ACCEPT_ENCODING, "gzip, deflate, br;q=0.9, zstd")]);
+        assert_eq!(hd(&br, header::CONTENT_ENCODING).as_deref(), Some("br"));
+        assert_eq!(hd(&br, header::CONTENT_TYPE).as_deref(), Some("application/wasm"));
+        let tag_br = hd(&br, header::ETAG).unwrap();
+        assert_ne!(tag, tag_br, "je Fassung ein eigener ETag");
+        let small = body(br).await;
+        assert!(small.len() * 2 < ui::ADMIN_BG_WASM.len());
+        // 304 je Fassung, und nur mit dem passenden ETag
+        assert_eq!(get("admin_bg.wasm", "", &[(header::IF_NONE_MATCH, &tag)]).status(), StatusCode::NOT_MODIFIED);
+        for list in [format!("W/{tag}"), format!("\"alt\", W/{tag}"), "*".to_string()] {
+            assert_eq!(get("admin_bg.wasm", "", &[(header::IF_NONE_MATCH, &list)]).status(), StatusCode::NOT_MODIFIED, "{list}");
+        }
+        let same = get("admin_bg.wasm", "", &[(header::ACCEPT_ENCODING, "br"), (header::IF_NONE_MATCH, &tag_br)]);
+        assert_eq!(same.status(), StatusCode::NOT_MODIFIED);
+        assert!(hd(&same, header::VARY).is_some());
+        assert_eq!(get("admin_bg.wasm", "", &[(header::ACCEPT_ENCODING, "br"), (header::IF_NONE_MATCH, &tag)]).status(), StatusCode::OK);
+        // Versionierte Adresse: dauerhaft, falsche Version nicht
+        let v = tag.trim_matches('"');
+        assert!(hd(&get("admin_bg.wasm", &format!("?v={v}"), &[(header::ACCEPT_ENCODING, "br")]), header::CACHE_CONTROL).unwrap().contains("immutable"));
+        assert_eq!(hd(&get("admin_bg.wasm", "?v=alt", &[]), header::CACHE_CONTROL).as_deref(), Some("no-cache"));
+        let index = String::from_utf8(body(get("index.html", "", &[])).await).unwrap();
+        assert!(index.contains("./app.css?v="), "{index}");
+    }
 }

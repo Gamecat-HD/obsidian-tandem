@@ -19,10 +19,11 @@ function freePort() {
 	});
 }
 
-export async function startRustServer({ build = true } = {}) {
+/** `bin`: anderes Programm; `start(bin)` setzt später mit denselben Daten ein anderes darauf (Umstieg). */
+export async function startRustServer({ build = true, env = {}, bin = BIN } = {}) {
 	if (build && !process.env.TANDEM_BIN) execFileSync("cargo", ["build", "--release", "-q"], { cwd: SERVER, stdio: "inherit" });
 	const data = await mkdtemp(join(tmpdir(), "tandem-srv-"));
-	const cli = (...args) => execFileSync(BIN, ["--data", data, ...args], { encoding: "utf8" }).trim();
+	const cli = (...args) => execFileSync(bin, ["--data", data, ...args], { encoding: "utf8" }).trim();
 	cli("space", "add", "test", "Test");
 	const tokens = {};
 	for (const [u, role] of [["alice", "owner"], ["bob", "write"], ["carol", "write"], ["reader", "read"]]) {
@@ -35,8 +36,8 @@ export async function startRustServer({ build = true } = {}) {
 	const url = `http://127.0.0.1:${port}`;
 	let proc;
 	const up = async () => {
-		proc = spawn(BIN, ["--data", data, "serve", "--listen", `127.0.0.1:${port}`], {
-			env: { ...process.env, RUST_LOG: process.env.RUST_LOG ?? "tandem_server=info" },
+		proc = spawn(bin, ["--data", data, "serve", "--listen", `127.0.0.1:${port}`], {
+			env: { ...process.env, RUST_LOG: process.env.RUST_LOG ?? "tandem_server=info", ...env },
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		proc.stdout.on("data", (d) => log.push(String(d)));
@@ -56,7 +57,7 @@ export async function startRustServer({ build = true } = {}) {
 	await up();
 	return {
 		stop: down,
-		start: up,
+		start: (next = bin) => ((bin = next), up()),
 		kind: "rust",
 		url,
 		space: "test",

@@ -81,8 +81,23 @@ export default class TandemPlugin extends Plugin {
 		this.app.saveLocalStorage(LS_DEVICE, d);
 	}
 
+	/**
+	 * Obsidian merkt sich das Manifest beim Start. Nach einem Update im laufenden Betrieb (Update-Knopf) stünde hier noch
+	 * die alte Nummer, und der Server lehnte das Plugin bis zum Neustart von Obsidian ab.
+	 */
+	private async refreshVersion() {
+		const dir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+		try {
+			const m = JSON.parse(await this.app.vault.adapter.read(`${dir}/manifest.json`)) as { id?: string; version?: string };
+			if (m.id === this.manifest.id && m.version) this.manifest.version = m.version;
+		} catch (e) {
+			console.warn("[tandem] manifest.json nicht lesbar", e);
+		}
+	}
+
 	async onload() {
-		this.settings = { ...DEFAULT_SETTINGS, ...((await this.loadData()) as Partial<TandemSettings>) };
+		const [data] = await Promise.all([this.loadData() as Promise<Partial<TandemSettings>>, this.refreshVersion()]);
+		this.settings = { ...DEFAULT_SETTINGS, ...data };
 		this.registerEditorExtension(collabBaseExtension());
 		this.registerEditorExtension(this.blameExt);
 		if (this.settings.blame) this.blameExt.push(blameExtension({ me: () => this.authorInfo() }));
@@ -147,7 +162,7 @@ export default class TandemPlugin extends Plugin {
 		// Mobil: im Hintergrund trennen (Akku), beim Zurückkehren sofort neu abgleichen.
 		this.registerDomEvent(document, "visibilitychange", () => {
 			// Große Docs werden verzögert gespeichert – bevor das System die App womöglich beendet, alles sichern.
-			if (document.hidden) void this.sync?.docs.flushAllPersists();
+			if (document.hidden) void this.sync?.docs.flushAllPersists().then(() => this.sync?.settle(true)).catch((e) => console.warn("[tandem] Speichern", e));
 			if (!Platform.isMobile || !this.conn) return;
 			if (document.hidden) {
 				this.hiddenTimer = window.setTimeout(() => this.conn?.stop(), 20000);
@@ -347,6 +362,15 @@ export default class TandemPlugin extends Plugin {
 			key: this.key,
 			onReferencedDelete: (items, restore) => this.warnReferencedDelete(items, restore),
 			represented: (path, hash) => this.live.represented(path, hash),
+			onStuck: (kind, paths) => {
+				const list = paths.slice(0, 5).map((p) => `„${p}“`).join(", ") + (paths.length > 5 ? ` und ${paths.length - 5} weitere` : "");
+				new Notice(
+					kind === "file"
+						? `Tandem: ${list} lässt sich auf diesem Gerät nicht lesen oder schreiben. Enthält der Name Zeichen, die hier nicht erlaubt sind (z. B. ? : *), bitte umbenennen. Alles andere wird weiter abgeglichen.`
+						: `Tandem: Noch nicht geteilt: ${list}. Der Inhalt fehlt auf dem Server, bis das Gerät, das die Notiz angelegt hat, wieder online war.`,
+					20000,
+				);
+			},
 			onTransferLost: (t) => {
 				const name = t.path.split("/").pop();
 				new Notice(`Tandem: Beim Übertragen von „${name}“${formatSize(t.size)} wurde die App beendet. Die Datei wird auf diesem Gerät übersprungen. Erneut versuchen: Einstellungen → Tandem.`, 20000);

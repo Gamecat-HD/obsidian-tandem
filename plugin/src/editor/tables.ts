@@ -16,7 +16,7 @@
  * Dekorationen gefunden und nur per Duck-Typing benutzt. Fehlt etwas, entfällt nur die Anzeige.
  */
 import { ChangeSet } from "@codemirror/state";
-import { EditorView, ViewPlugin, layer, type LayerMarker, type ViewUpdate } from "@codemirror/view";
+import { EditorView, ViewPlugin, layer, type DecorationSet, type LayerMarker, type ViewUpdate } from "@codemirror/view";
 import { ySyncFacet } from "y-codemirror.next";
 import * as Y from "yjs";
 import type { Awareness } from "y-protocols/awareness";
@@ -202,16 +202,24 @@ interface Cover {
 	widget: unknown;
 }
 
-function coverAt(view: EditorView, pos: number): Cover | null {
-	let found: Cover | null = null;
+/** Dekorationen aller Quellen, einmal je Zeichnen ausgewertet (nicht je fremdem Cursor). */
+function decorationSets(view: EditorView): DecorationSet[] {
+	const out: DecorationSet[] = [];
 	for (const src of view.state.facet(EditorView.decorations)) {
-		let set;
 		try {
-			set = typeof src === "function" ? src(view) : src;
+			const set = typeof src === "function" ? src(view) : src;
+			if (set?.size) out.push(set);
 		} catch {
-			continue;
+			/* fremde Erweiterung */
 		}
-		set?.between(pos, pos, (from, to, deco) => {
+	}
+	return out;
+}
+
+function coverAt(sets: DecorationSet[], pos: number): Cover | null {
+	let found: Cover | null = null;
+	for (const set of sets) {
+		set.between(pos, pos, (from, to, deco) => {
 			const widget = deco.spec.widget;
 			if (!widget || from === to) return;
 			// Block-Widgets verschlucken auch Cursor an ihren Rändern, Inline-Widgets nur am Anfang.
@@ -301,6 +309,31 @@ class WidgetBox implements LayerMarker {
 	}
 }
 
+/** Beobachtet die umrahmten Widgets; je Element die Größe, mit der zuletzt gezeichnet wurde. */
+const boxWatch = new WeakMap<EditorView, { observer: ResizeObserver; sizes: Map<Element, string> }>();
+const sizeOf = (r: DOMRect) => `${r.width}×${r.height}`;
+
+/** Formeln und Einbettungen wachsen nach dem Zeichnen noch (MathJax, Bilder), ohne dass der Editor es meldet. */
+function watchBoxes(view: EditorView, els: Iterable<HTMLElement>) {
+	let w = boxWatch.get(view);
+	const sizes = new Map<Element, string>();
+	for (const el of els) sizes.set(el, sizeOf(el.getBoundingClientRect()));
+	if (!w) {
+		if (!sizes.size) return;
+		const created = {
+			observer: new ResizeObserver((entries) => {
+				// Eine leere Transaktion lässt die Ebene neu messen.
+				if (entries.some((e) => e.target.isConnected && created.sizes.get(e.target) !== sizeOf(e.target.getBoundingClientRect()))) view.dispatch({});
+			}),
+			sizes: new Map<Element, string>(),
+		};
+		boxWatch.set(view, (w = created));
+	}
+	for (const el of w.sizes.keys()) if (!sizes.has(el)) w.observer.unobserve(el);
+	for (const el of sizes.keys()) if (!w.sizes.has(el)) w.observer.observe(el);
+	w.sizes = sizes;
+}
+
 /**
  * (2) Fremde Cursor in gerenderten Bereichen anzeigen: in Tabellen als Cursor in der Zelle,
  * in anderen Widgets (Formeln, Callouts, Einbettungen) als farbiger Rahmen um den ganzen Block.
@@ -310,16 +343,19 @@ export const hiddenCarets = layer({
 	class: "tandem-hidden-carets",
 	// Jede Transaktion: auch reine Awareness-Meldungen von yRemoteSelections und Zell-Eingaben.
 	update: (u) => u.transactions.length > 0 || u.focusChanged,
+	destroy(_dom, view) {
+		boxWatch.get(view)?.observer.disconnect();
+		boxWatch.delete(view);
+	},
 	markers(view) {
 		const conf = view.state.facet(ySyncFacet);
 		if (!conf) return [];
 		const awareness = conf.awareness as Awareness;
-		const states = awareness.getStates();
-		if (states.size <= 1) return [];
 		const ytext = conf.ytext;
 		const ydoc = ytext.doc!;
 		const out: LayerMarker[] = [];
 		const boxes = new Map<HTMLElement, Who[]>();
+		let sets: DecorationSet[] | undefined;
 		// Layout erst messen, wenn tatsächlich ein fremder Cursor in einem verdeckten Widget steht (sonst Reflow je Taste).
 		let baseLeft = 0;
 		let baseTop = 0;
@@ -331,11 +367,13 @@ export const hiddenCarets = layer({
 			baseLeft = rect.left - view.scrollDOM.scrollLeft * view.scaleX;
 			baseTop = rect.top - view.scrollDOM.scrollTop * view.scaleY;
 		};
-		states.forEach((st: Record<string, any>, id: number) => {
+		awareness.getStates().forEach((st: Record<string, any>, id: number) => {
 			if (id === awareness.clientID || !st?.cursor?.head) return;
 			const head = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(st.cursor.head), ydoc);
 			if (!head || head.type !== ytext || head.index > view.state.doc.length) return;
-			const cover = coverAt(view, head.index);
+			// Außerhalb des gezeichneten Bereichs gibt es kein Widget, an dem sich etwas anzeigen ließe.
+			if (head.index < view.viewport.from || head.index > view.viewport.to) return;
+			const cover = coverAt((sets ??= decorationSets(view)), head.index);
 			if (!cover) return;
 			const { color = "#30bced", name = "Anonymous" } = st.user ?? {};
 			if (isTable(cover.widget)) {
@@ -352,6 +390,7 @@ export const hiddenCarets = layer({
 			list.push({ color, name });
 			boxes.set(el, list);
 		});
+		watchBoxes(view, boxes.keys());
 		if (boxes.size) {
 			measure();
 			for (const [el, who] of boxes) {

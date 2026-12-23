@@ -10,26 +10,7 @@
 <link rel="stylesheet" href="./app.css">
 </head>
 <body>
-<a class="skip" href="#main" id="skip">Zum Inhalt springen</a>
-<header class="top">
-  <a class="brand" href="#/">Tandem</a>
-  <nav class="nav" aria-label="Hauptnavigation" id="nav">
-    <a href="#/" data-route="overview">Übersicht</a>
-    <a href="#/vaults" data-route="vaults">Vaults</a>
-    <a href="#/users" data-route="users">Personen</a>
-    <a href="#/services" data-route="services">Schnittstellen</a>
-    <a href="#/backups" data-route="backups">Sicherungen</a>
-    <a href="#/stats" data-route="stats">Statistik</a>
-    <a href="#/audit" data-route="audit">Protokoll</a>
-    <a href="#/account" data-route="account">Konto</a>
-  </nav>
-  <a class="who" id="who" href="#/account" hidden></a>
-</header>
-<main id="main" tabindex="-1">
-  <noscript><p class="notice">Die Verwaltung benötigt JavaScript.</p></noscript>
-</main>
-<div class="toasts" id="toasts" popover="manual" role="status" aria-live="polite" aria-atomic="false"></div>
-<dialog class="overlay" id="overlay" closedby="none"></dialog>
-<script type="module" src="./app.js"></script>
+<div id="app"></div>
+<script type="module" src="./boot.js"></script>
 </body>
 </html>

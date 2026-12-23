@@ -132,6 +132,15 @@ pub fn read_index(doc: &Doc) -> Vec<Entry> {
     v
 }
 
+/// Ein einzelner Eintrag des Index (auch gelöscht), ohne die übrigen zu lesen.
+pub fn read_entry(doc: &Doc, id: &str) -> Option<Entry> {
+    let files = doc.get_or_insert_map("files");
+    match files.get(&doc.transact(), id) {
+        Some(Out::Any(Any::Map(m))) => entry_from(id, &m),
+        _ => None,
+    }
+}
+
 /// Lebender Eintrag für einen Pfad – bei Doppelungen gewinnt wie im Plugin die kleinste docId.
 pub fn id_for_path(entries: &[Entry], path: &str) -> Option<String> {
     entries.iter().filter(|e| !e.del && e.path == path).map(|e| e.id.clone()).min()
@@ -476,6 +485,8 @@ mod tests {
         }
         let e = read_index(&doc);
         assert_eq!(e.len(), 1);
+        assert_eq!(format!("{:?}", read_entry(&doc, &id).unwrap()), format!("{:?}", e[0]));
+        assert!(read_entry(&doc, "fehlt").is_none());
         assert!(e[0].del);
         assert_eq!(e[0].path, "a.md");
         assert!(e[0].ts > 1.7e12, "ts in Millisekunden");

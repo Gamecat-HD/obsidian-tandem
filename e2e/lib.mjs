@@ -12,10 +12,10 @@ export const ROOT = resolve(import.meta.dirname, "..");
 export { sleep };
 
 /** Server starten: Referenz (Node, Standard) oder Rust (TANDEM_SERVER=rust). Liefert {url, close, kind}. */
-export async function startServer({ rust = false } = {}) {
+export async function startServer({ rust = false, env } = {}) {
 	if (rust || process.env.TANDEM_SERVER === "rust") {
 		const { startRustServer } = await import("./rust-server.mjs");
-		return startRustServer();
+		return startRustServer({ env });
 	}
 	const { startReferenceServer } = await import("../protocol/reference-server.mjs");
 	const s = await startReferenceServer(0);

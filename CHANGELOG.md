@@ -1,5 +1,74 @@
 # Änderungen
 
+## 0.11.0
+
+- **Plugin und Server gemeinsam auf 0.11.0 aktualisieren:** Tandem verbindet nur gleiche Versionen.
+- **Hinter einem Reverse-Proxy `TANDEM_TRUSTED_PROXIES` setzen:** siehe [docs/INSTALL.md](docs/INSTALL.md).
+
+### Behoben (Datensicherheit)
+
+- Beim Zusammenführen mit veralteter Grundlage entsteht kein doppelter, verschachtelter Text mehr. Auch sehr verschiedene Fassungen blockieren das Zusammenführen nicht mehr.
+- Füllen zwei Geräte dasselbe leere Feld aus, bleiben beide Zeilen stehen, statt zu einem Wert zu verkleben. Zahlen verkleben nicht mehr. Eigenschaften am Notizanfang stehen nie doppelt da (bei Widerspruch gilt der Wert aus dem gemeinsamen Stand).
+- Offline geänderte Notizen werden beim Verbinden wieder vollständig hochgeladen.
+- Früher liegen gebliebene eigene und verpasste fremde Änderungen werden nach dem Update einmalig im Hintergrund nachgeholt. Dafür vergleicht jedes Gerät einmal alle Notizen mit dem Server, in beide Richtungen, gedrosselt und nach einem Abbruch fortsetzbar. Bei 2000 Notizen und 40 ms je Richtung dauert das rund 15 s.
+- Eine gelöschte und gleich danach am selben Ort neu angelegte Notiz bekommt nicht mehr den alten Inhalt. Das gilt auch, wenn eine Notiz ersetzt wird, während das Löschen noch läuft.
+- Legen zwei Geräte fast gleichzeitig dieselbe Notiz an, bleiben beide Fassungen erhalten. Wird eine neue Notiz gleich nach dem Anlegen geändert, entstehen keine doppelten Docs.
+- Legt ein anderes Programm (Git, Syncthing) eine Datei an, bevor sie geholt ist, entstehen keine doppelten Zeilen. Füllt eine Vorlage eine neu angelegte Notiz, bleibt die Fassung des anderen Geräts erhalten.
+- Antwortet der Server nicht, wird eine Notiz nicht mehr leer geöffnet oder überschrieben. Unvollständiges und Fehlgeschlagenes wird wiederholt.
+- Lehnt der Server eine Änderung ab, bleibt sie vorgemerkt und wird später erneut gesendet. Die Pause wächst, statt im Kreis zu laufen.
+- Lässt sich eine Datei auf einem Gerät nicht anlegen, gibt es einen Hinweis, und der übrige Abgleich läuft weiter.
+- Ein Lesefehler der lokalen Datenbank blockiert eine Notiz nicht mehr bis zum Neustart. Wird eine Notiz von außen umbenannt, wird sie sofort neu abgeglichen.
+- Nach dem Update über den Knopf in den Einstellungen verbindet sich das Plugin sofort. Bisher meldete es bis zum Neustart von Obsidian die alte Version und wurde vom Server abgelehnt.
+- Der Rahmen um Formeln passt sich der Größe an.
+- Sicherungen erscheinen erst, wenn sie vollständig gespeichert sind. Reste nach einem Absturz werden beim Start gelöscht.
+- Nach dem Löschen eines Vaults bleiben keine Versionsstände zurück.
+- Beim Einschalten der Verschlüsselung wird kein Klartext mehr aus geöffneten Dateien gespeichert.
+- **Große Tabellen:** Eine neue Spaltenbreite ersetzt ab etwa 150 Zeilen nicht mehr die ganze Tabelle. Was andere gleichzeitig in eine Zelle tippen, bleibt in der Zelle.
+- **Ink:** Fehlt mitten in einer `.ink`-Datei ein Stück, wird sie wieder abgelehnt. Seit 0.10.2 konnten dabei Striche bei allen Teilnehmern gelöscht werden. Gültige Dateien anderer Programme (andere Schlüsselreihenfolge oder Zahlenschreibweise) werden weiter übernommen.
+- **Letzte Zeichen:** Kam eine Änderung genau beim Schließen einer Notiz an, fehlte sie in der Datei, bis die Notiz wieder geöffnet oder geändert wurde. Jetzt wird nach dem Schließen noch einmal abgeglichen.
+- **Server:** Ein Update, das auf seinen Vorgänger wartet, geht nach einem Speicherfehler nicht mehr verloren.
+
+### Schneller
+
+- Der Start mit 5000 Notizen dauert 116 → 74 ms. Der Neustart direkt nach dem Erstabgleich mit 2000 Notizen bei 40 ms je Richtung dauert 4,6 → 0,29 s. Der Erstabgleich selbst ist etwas schneller (2000 Notizen bei 40 ms je Richtung: 4,3 → 4,1 s).
+- Ordner werden als Ganzes gelöscht. Wird ein Ordner umbenannt und kurz danach gelöscht, sind die 1000 Dateien beim anderen Gerät jetzt nach etwa 1 s weg; in 0.10.2 blieben sie dort liegen (3 von 3 Läufen).
+- Tippen, eine einzelne neue Notiz und Anhänge sind gleich schnell. Viele Notizen auf einmal anlegen oder importieren dauert rund 6 % länger.
+- Getipptes kommt bei den anderen auch dann ohne spürbare Hänger an, wenn der Server gerade sichert, verdichtet oder große Notizen lädt.
+- Der Server braucht weniger Speicher je Verbindung und liefert die Admin-Oberfläche kleiner. Gehen Geräte den ganzen Vault durch (Erstabgleich, einmaliger Abgleich nach dem Update), bleibt sein Speicher begrenzt: Bei 20 000 Notizen sind es rund 45 statt 750 MiB.
+- Der Erstabgleich startet je nach Leitung mit mehr gleichzeitigen Notizen (bis 64), gleicht bis zu 128 gleichzeitig ab und bündelt lokale Schreibzugriffe.
+- Lokale Änderungen desselben Moments gehen als ein Paket an den Server. Beim Beenden wird alles gemeinsam gespeichert.
+
+### Sicherheit
+
+- In der Admin-Oberfläche gesperrte oder entfernte Geräte verlieren sofort alle Rechte, auch wenn sie die Trennung ignorieren. Beim Trennen wird die Verbindung zuerst geschlossen und dann die Rechte genommen; so gibt es kein falsches „kein Zugriff“ mehr.
+- **Anmeldung nur mit Passkey:** Unter „Konto“ → Passkeys lässt sich der Code aus der Authenticator-App als Ausweichweg abschalten. Dann ist nach dem Passwort nur noch ein Passkey möglich. Eine Phishing-Seite, die Passwort und Code abfängt, kommt nicht mehr hinein.
+- Einschalten geht nur mit Passkey; den letzten Passkey kann man erst nach dem Ausschalten entfernen. Notfall: `tandem-server admin setup <kennung>` setzt den Zugang samt Schalter zurück.
+- **Erneute Bestätigung für kritische Aktionen:** Passkey hinzufügen/entfernen, „Nur Passkey“ umschalten, Schnittstelle anlegen, Token neu erzeugen, Person als Schnittstelle übernehmen, Einladungscode erzeugen, andere Sitzungen beenden und Sicherung herunterladen verlangen eine Bestätigung, die höchstens 10 min alt ist (Anmeldung zählt).
+- Sonst fragt die Oberfläche im Dialog „Aktion bestätigen“ nach Passwort und Code oder Passkey und führt die Aktion danach aus.
+- Eine gestohlene, offene Sitzung kann so keine Passkeys, Tokens oder Datenbank-Kopien mehr unbemerkt erzeugen.
+- API: 403 mit `code: "reauth_required"`, neue Routen `/admin/api/reauth*` und `/admin/api/passkey-only` (siehe [docs/ADMIN.md](docs/ADMIN.md)). Die Datenbank bekommt dafür die Spalten `admins.passkey_only` und `admin_sessions.auth_at` (automatische Migration).
+- **Backup-Download ohne Zugangsdaten:** Eine heruntergeladene Sicherung (`.db` über `/admin/api/backups/{name}/download`) enthält keine TOTP-Geheimnisse, Passwort-Hashes, Sitzungen, Geräte-/Dienst-Tokens oder offenen Setup- und Einladungscodes mehr.
+- Vault-Daten bleiben vollständig; die Sicherungen auf dem Server bleiben unverändert. Die Admin-Oberfläche weist beim Download darauf hin.
+- **Client-IP nur noch von vertrauten Proxys:** Bisher übernahm der Server `CF-Connecting-IP`/`X-Real-IP`/`X-Forwarded-For` ungeprüft. Wer den Server am Proxy vorbei erreichte, konnte so die Fehlversuchs-Bremse umgehen und falsche IPs ins Audit-Log schreiben.
+- Jetzt zählt die Adresse der Verbindung. Header wertet der Server nur aus, wenn die Verbindung von einem Proxy aus `TANDEM_TRUSTED_PROXIES` kommt (IPs/CIDRs, `private`, `cloudflare`), `X-Forwarded-For` von rechts gelesen; der Header ist mit `TANDEM_CLIENT_IP_HEADER` wählbar.
+- Sonst laufen alle Anfragen unter der Proxy-Adresse und teilen sich die IP-Bremse; der Server warnt im Log. Beispiel: `TANDEM_TRUSTED_PROXIES=private,cloudflare` für Cloudflare → NPM. Details: [docs/INSTALL.md](docs/INSTALL.md).
+- **Keine Aussperrung durch Fremde:** Falsche Passwörter sperren ein Admin-Konto nicht mehr (bisher 15 min bis 24 h, auslösbar von jedem, der die Kennung kannte).
+- Stattdessen wird die Kennung nach 5 Fehlern gebremst (2 s je Versuch, einzeln); das richtige Passwort kommt immer durch. Die Sperre gilt nur noch für Fehlversuche beim zweiten Faktor.
+- Unbekannte Kennungen und bestehende Konten antworten gleich (vorher verriet „429 … in N min“ die Kennung).
+- **Begrenzte Tabellen und Audit-Log:** Fehlversuchs-Zähler je IP (Admin, Einladungscodes) speichern nur gültige IP-Adressen und höchstens 10 000 Einträge.
+- Im Audit-Log haben Fehlversuche ein eigenes Kontingent (1000) neben 5000 Admin-Aktionen; Fehlversuche mit unbekannter Kennung kommen nur ins Server-Log.
+
+### Admin-Oberfläche
+
+- Die Oberfläche unter `/admin/` läuft jetzt mit Lumivy (Rust/WASM, Quellen in `server/admin-ui/`) statt JavaScript. Verhalten, Texte und API-Aufrufe bleiben gleich.
+- `/admin2/` leitet dauerhaft auf `/admin/` um.
+
+### Installation/Deploy
+
+- `deploy/redeploy.sh` holt bei jedem Fehler, bei Strg+C und bei Verbindungsabbruch den alten Container zurück. Bisher blieb der Server aus, wenn sich der neue Container nicht anlegen ließ.
+- Der neue Container wird vor dem Stoppen des alten angelegt; Reste eines früheren Deploys brechen vor jeder Änderung ab.
+- Das Docker-Image baut die Admin-Oberfläche selbst (WASM-Stufe). Lumivy kommt von crates.io.
+
 ## 0.10.2
 
 - **Plugin deutlich schneller:**

@@ -1,0 +1,10 @@
+target/
+admin-ui/target/
+admin-ui/dist/
+admin-ui/.dev/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+data/

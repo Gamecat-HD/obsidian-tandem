@@ -22,12 +22,19 @@ use tracing::{debug, info, warn};
 
 pub const MAX_FRAME: usize = 8 << 20;
 pub const MAX_BLOB: usize = 100 << 20;
+/// Puffer je WebSocket. Der Lesepuffer wird vor jedem Lesen ganz genullt und bleibt damit belegt –
+/// die Vorgabe von 128 KiB kostete das je Verbindung.
+const WS_READ_BUF: usize = 16 << 10;
+const WS_WRITE_BUF: usize = 32 << 10;
+/// So viele wartende Frames gehen höchstens zusammen auf die Leitung, bevor der Schreiber wieder auf
+/// Schließsignal und Ping schaut.
+const WRITE_BATCH: usize = 64;
 
 #[derive(Clone)]
 pub struct App {
     pub hub: Arc<Hub>,
     pub blob_dir: PathBuf,
-    redeem_limit: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+    redeem_limit: Arc<Mutex<RateTable>>,
     pub admin: Arc<crate::admin::AdminState>,
     /// Offene Änderungs-Feeds (Lese-API) je Person/Dienst – für die Dienste-Ansicht im Admin
     pub feeds: Arc<Mutex<HashMap<String, usize>>>,
@@ -35,7 +42,7 @@ pub struct App {
 
 impl App {
     pub fn new(hub: Arc<Hub>, blob_dir: PathBuf) -> Self {
-        Self { hub, blob_dir, redeem_limit: Arc::default(), admin: Arc::new(crate::admin::AdminState::new()), feeds: Arc::default() }
+        Self { hub, blob_dir, redeem_limit: Arc::new(Mutex::new(RateTable::new(Duration::from_secs(600), RATE_TABLE_MAX))), admin: Arc::new(crate::admin::AdminState::new()), feeds: Arc::default() }
     }
 }
 
@@ -61,7 +68,24 @@ pub fn router(app: App) -> Router {
         .route("/api/file/{space}/{doc}", get(crate::files_api::file))
         .route("/api/changes/{space}", get(crate::files_api::changes))
         .layer(DefaultBodyLimit::max(MAX_BLOB))
+        // Ganz außen: jede Route (auch Admin und Fallback) sieht nur die hier ermittelte Client-IP.
+        .layer(axum::middleware::from_fn(resolve_client_ip))
         .with_state(app)
+}
+
+/// Client-IP aus Verbindung und (nur von vertrauten Proxys) Header bestimmen und als internen Header
+/// weitergeben. Ein vom Client mitgeschickter Wert dieses Headers wird immer entfernt.
+async fn resolve_client_ip(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    let cfg = crate::proxy::config();
+    crate::proxy::warn_ignored_headers(cfg, peer, req.headers());
+    let ip = crate::proxy::resolve(cfg, peer, req.headers());
+    let h = req.headers_mut();
+    h.remove(crate::proxy::RESOLVED_HEADER);
+    if let Some(v) = ip.and_then(|ip| axum::http::HeaderValue::from_str(&ip.to_string()).ok()) {
+        h.insert(crate::proxy::RESOLVED_HEADER, v);
+    }
+    next.run(req).await
 }
 
 // ── Client-Version ───────────────────────────────────────────────────
@@ -106,7 +130,7 @@ async fn require_plugin_header(req: axum::extract::Request, next: axum::middlewa
 // ── WebSocket ────────────────────────────────────────────────────────
 
 async fn ws_handler(ws: WebSocketUpgrade, State(app): State<App>) -> Response {
-    ws.max_message_size(MAX_FRAME).max_frame_size(MAX_FRAME).on_upgrade(move |s| handle_socket(s, app))
+    ws.max_message_size(MAX_FRAME).max_frame_size(MAX_FRAME).read_buffer_size(WS_READ_BUF).write_buffer_size(WS_WRITE_BUF).on_upgrade(move |s| handle_socket(s, app))
 }
 
 async fn handle_socket(socket: WebSocket, app: App) {
@@ -117,7 +141,7 @@ async fn handle_socket(socket: WebSocket, app: App) {
         Ok(Some(Ok(Message::Binary(b)))) => b,
         _ => return,
     };
-    let (user, bound, device, token_hash) = match codec::decode_client(&hello) {
+    let (user, token, bound, device, token_hash) = match codec::decode_client(&hello) {
         Ok(Frame::Hello { version: 1, token, device, client }) => {
             if let Err(msg) = check_client(client) {
                 debug!(device, client, "Plugin-Version passt nicht – abgelehnt");
@@ -125,9 +149,9 @@ async fn handle_socket(socket: WebSocket, app: App) {
                 let _ = sink.close().await;
                 return;
             }
-            let u = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).auth(token).ok().flatten();
+            let u = app.hub.auth(token).ok().flatten();
             match u {
-                Some((u, _)) if app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).is_service(&u.id).unwrap_or(false) => {
+                Some((u, _)) if app.hub.read(|st| st.is_service(&u.id)).unwrap_or(false) => {
                     let _ = sink.send(Message::Binary(codec::error(403, "", "Dienste nutzen die Lese-API, nicht den WebSocket").into())).await;
                     let _ = sink.close().await;
                     return;
@@ -135,7 +159,7 @@ async fn handle_socket(socket: WebSocket, app: App) {
                 Some((u, bound)) => {
                     let (device, hash) = (device.chars().take(64).collect::<String>(), sha256_hex(token.as_bytes()));
                     let _ = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).rename_token(&hash, &device);
-                    (u, bound, device, hash)
+                    (u, token, bound, device, hash)
                 }
                 None => {
                     let _ = sink.send(Message::Binary(codec::error(401, "", "Token ungültig").into())).await;
@@ -150,7 +174,7 @@ async fn handle_socket(socket: WebSocket, app: App) {
         }
         _ => return,
     };
-    let mut spaces_list = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).spaces_of(&user.id).unwrap_or_default();
+    let mut spaces_list = app.hub.read(|st| st.spaces_of(&user.id)).unwrap_or_default();
     // Ein Gerät gehört zu einem Vault: Gebunden sieht es nur diesen, sonst bindet es sich beim ersten Zugriff (unten).
     let mut unbound = bound.is_none();
     if let Some(b) = &bound {
@@ -163,17 +187,18 @@ async fn handle_socket(socket: WebSocket, app: App) {
     }
 
     let (tx, mut rx) = mpsc::channel::<Out>(2048);
-    let close = Arc::new(tokio::sync::Notify::new());
+    let close = Arc::new(crate::hub::Closer::default());
     let stats = Arc::new(crate::metrics::ConnStats::default());
     stats.connected_at.store(crate::db::now() as u64, Relaxed);
     let id = app.hub.register(tx, close.clone(), user.clone(), device.clone(), token_hash, spaces, stats.clone());
+    app.hub.recheck(id, token, &spaces_list);
     // Zeitpunkt des letzten Pings (µs seit `epoch`) → Laufzeit beim Pong
     let epoch = Instant::now();
     let ping_at = Arc::new(AtomicU64::new(0));
     info!(user = user.id, device, conn = id, "verbunden");
 
     // 2. Schreiber: Frames + WS-Pings (hält Proxys wie Cloudflare wach; die Pong-Laufzeit ist die Latenz des Geräts)
-    let writer = {
+    let mut writer = {
         let (stats, ping_at, hub, close) = (stats.clone(), ping_at.clone(), app.hub.clone(), close.clone());
         tokio::spawn(async move {
             let mut ping = tokio::time::interval(Duration::from_secs(30));
@@ -181,12 +206,21 @@ async fn handle_socket(socket: WebSocket, app: App) {
             loop {
                 tokio::select! {
                     biased; // Schließen vor dem Abarbeiten der restlichen Frames
-                    _ = close.notified() => { let _ = sink.close().await; break }
+                    _ = close.writer.notified() => { let _ = sink.close().await; break }
                     out = rx.recv() => match out {
-                        Some(Out::Frame(f)) => {
-                            stats.bytes_out.fetch_add(f.len() as u64, Relaxed);
-                            hub.metrics.frame_out(f.len());
-                            if sink.send(Message::Binary(f.into())).await.is_err() { break }
+                        // Alles, was schon wartet, zusammen schreiben: ein Systemaufruf statt einer je Frame.
+                        Some(first) => {
+                            let mut next = Some(first);
+                            let mut n = 0;
+                            let mut ok = true;
+                            while let Some(Out::Frame(f)) = next.take() {
+                                stats.bytes_out.fetch_add(f.len() as u64, Relaxed);
+                                hub.metrics.frame_out(f.len());
+                                if sink.feed(Message::Binary(f)).await.is_err() { ok = false; break }
+                                n += 1;
+                                if n < WRITE_BATCH { next = rx.try_recv().ok() }
+                            }
+                            if !ok || sink.flush().await.is_err() { break }
                         }
                         None => { let _ = sink.close().await; break }
                     },
@@ -201,9 +235,13 @@ async fn handle_socket(socket: WebSocket, app: App) {
 
     // 3. Leser
     loop {
-        let msg = match tokio::time::timeout(Duration::from_secs(90), stream.next()).await {
-            Ok(Some(Ok(m))) => m,
-            _ => break,
+        let msg = tokio::select! {
+            biased; // Getrennt: auch schon empfangene Frames nicht mehr annehmen
+            _ = close.reader.notified() => break,
+            m = tokio::time::timeout(Duration::from_secs(90), stream.next()) => match m {
+                Ok(Some(Ok(m))) => m,
+                _ => break,
+            },
         };
         let data = match msg {
             Message::Binary(b) => b,
@@ -261,6 +299,15 @@ async fn handle_socket(socket: WebSocket, app: App) {
         }
     }
     app.hub.unregister(id);
+    if close.is_closed() {
+        // Vom Server getrennt: Close-Frame noch hinausgehen lassen und auf die Antwort warten, damit der Client ein
+        // ordentliches Ende sieht. Was er bis dahin schickt, wird verworfen; wer nicht antwortet, fliegt raus.
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = (&mut writer).await;
+            while let Some(Ok(_)) = stream.next().await {}
+        })
+        .await;
+    }
     writer.abort();
     info!(user = user.id, conn = id, "getrennt");
 }
@@ -282,7 +329,7 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
 
 fn auth(app: &App, h: &HeaderMap) -> Result<(User, Option<String>), StatusCode> {
     let t = bearer(h).ok_or(StatusCode::UNAUTHORIZED)?;
-    app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).auth(t).ok().flatten().ok_or(StatusCode::UNAUTHORIZED)
+    app.hub.auth(t).ok().flatten().ok_or(StatusCode::UNAUTHORIZED)
 }
 
 pub(crate) fn require_role(app: &App, h: &HeaderMap, space: &str, write: bool) -> Result<User, StatusCode> {
@@ -290,20 +337,73 @@ pub(crate) fn require_role(app: &App, h: &HeaderMap, space: &str, write: bool) -
     if bound.is_some_and(|b| b != space) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let role = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).role(space, &u.id).ok().flatten().ok_or(StatusCode::FORBIDDEN)?;
+    let role = app.hub.read(|st| st.role(space, &u.id)).ok().flatten().ok_or(StatusCode::FORBIDDEN)?;
     if write && role == "read" {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(u)
 }
 
+/// Client-IP (von `resolve_client_ip` ermittelt, siehe `proxy.rs`). Immer eine gültige IP-Adresse
+/// oder „unbekannt“ – nie roher Header-Text des Clients.
 pub fn client_ip(h: &HeaderMap) -> String {
-    for k in ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"] {
-        if let Some(v) = h.get(k).and_then(|v| v.to_str().ok()) {
-            return v.split(',').next().unwrap_or("").trim().to_string();
-        }
+    h.get(crate::proxy::RESOLVED_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unbekannt".into())
+}
+
+/// Höchstzahl der Einträge in Zähler-Tabellen (Fehlversuche je IP o. ä.) – gegen Speicherwachstum.
+pub const RATE_TABLE_MAX: usize = 10_000;
+
+/// Zähler je Schlüssel in einem Zeitfenster (ab dem ersten Ereignis). Abgelaufene Einträge fallen weg;
+/// ist die Tabelle voll, verdrängt ein neuer Schlüssel den ältesten Eintrag.
+pub struct RateTable {
+    map: HashMap<String, (u32, Instant)>,
+    window: Duration,
+    max: usize,
+}
+
+impl RateTable {
+    pub fn new(window: Duration, max: usize) -> Self {
+        Self { map: HashMap::new(), window, max: max.max(1) }
     }
-    "direkt".into()
+
+    fn prune(&mut self, now: Instant) {
+        let w = self.window;
+        self.map.retain(|_, (_, t)| now.duration_since(*t) < w);
+    }
+
+    /// Ereignisse für `key` im laufenden Fenster.
+    pub fn count(&mut self, key: &str) -> u32 {
+        self.prune(Instant::now());
+        self.map.get(key).map_or(0, |e| e.0)
+    }
+
+    /// Ereignis zählen; liefert den neuen Stand.
+    pub fn hit(&mut self, key: &str) -> u32 {
+        let now = Instant::now();
+        self.prune(now);
+        if !self.map.contains_key(key)
+            && self.map.len() >= self.max
+            && let Some(oldest) = self.map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone())
+        {
+            self.map.remove(&oldest);
+        }
+        let e = self.map.entry(key.to_string()).or_insert((0, now));
+        e.0 = e.0.saturating_add(1);
+        e.0
+    }
+
+    pub fn reset(&mut self, key: &str) {
+        self.map.remove(key);
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
 }
 
 #[derive(Deserialize)]
@@ -316,11 +416,7 @@ async fn redeem(State(app): State<App>, h: HeaderMap, Json(req): Json<RedeemReq>
     {
         // Höchstens 10 Versuche pro IP und 10 Minuten.
         let mut lim = app.redeem_limit.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        lim.retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(600));
-        let e = lim.entry(client_ip(&h)).or_insert((0, now));
-        e.0 += 1;
-        if e.0 > 10 {
+        if lim.hit(&client_ip(&h)) > 10 {
             return (StatusCode::TOO_MANY_REQUESTS, "Zu viele Versuche").into_response();
         }
     }
@@ -421,7 +517,7 @@ async fn e2ee_setup(State(app): State<App>, h: HeaderMap, Path(space): Path<Stri
         st.audit(&me.id, &client_ip(&h), "space.e2ee", &space);
     }
     app.hub.drop_space(&space);
-    let n = app.hub.kick_where(|k| k.spaces.contains_key(&space));
+    let n = app.hub.kick_where(|k| k.has_space(&space));
     info!(by = me.id, space, kicked = n, "Ende-zu-Ende-Verschlüsselung eingerichtet");
     StatusCode::NO_CONTENT.into_response()
 }
@@ -430,7 +526,7 @@ async fn members(State(app): State<App>, h: HeaderMap, Path(space): Path<String>
     if let Err(c) = require_role(&app, &h, &space, false) {
         return c.into_response();
     }
-    match app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).members(&space) {
+    match app.hub.read(|st| st.members(&space)) {
         Ok(m) => Json(m).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -440,7 +536,7 @@ async fn status(State(app): State<App>, h: HeaderMap) -> Response {
     if let Err(c) = auth(&app, &h) {
         return c.into_response();
     }
-    let stats = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).stats().unwrap_or_default();
+    let stats = crate::hub::heavy(|| app.hub.read(|st| st.stats())).unwrap_or_default();
     Json(serde_json::json!({ "live": app.hub.status(), "store": stats, "rss_kib": rss_kib() })).into_response()
 }
 
@@ -607,7 +703,7 @@ async fn history_list(State(app): State<App>, h: HeaderMap, Path((space, doc)): 
     if codec::split_doc(&name).is_none() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let list = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).snapshots(&name).unwrap_or_default();
+    let list = app.hub.read(|st| st.snapshots(&name)).unwrap_or_default();
     Json(list.into_iter().map(|(ts, size)| serde_json::json!({ "ts": ts, "size": size })).collect::<Vec<_>>()).into_response()
 }
 
@@ -619,7 +715,7 @@ async fn history_get(State(app): State<App>, h: HeaderMap, Path((space, doc, ts)
     if codec::split_doc(&name).is_none() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot(&name, ts) {
+    match app.hub.read(|st| st.snapshot(&name, ts)) {
         Ok(Some(d)) => ([(header::CONTENT_TYPE, "application/octet-stream")], d).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
@@ -645,9 +741,212 @@ mod client_version_tests {
     }
 
     #[test]
+    fn rate_table_begrenzt() {
+        let mut t = RateTable::new(Duration::from_secs(60), 3);
+        assert_eq!(t.hit("a"), 1);
+        assert_eq!(t.hit("a"), 2);
+        t.hit("b");
+        t.hit("c");
+        assert_eq!(t.len(), 3);
+        // voll: neuer Schlüssel verdrängt den ältesten („a“)
+        t.hit("d");
+        assert_eq!(t.len(), 3);
+        assert_eq!(t.count("a"), 0);
+        assert_eq!(t.count("d"), 1);
+        t.reset("d");
+        assert_eq!(t.count("d"), 0);
+        // abgelaufene Einträge fallen weg
+        let mut t = RateTable::new(Duration::from_millis(1), 10);
+        t.hit("x");
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(t.count("x"), 0);
+        assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn client_ip_nur_gueltige_adressen() {
+        let mut h = HeaderMap::new();
+        assert_eq!(client_ip(&h), "unbekannt");
+        h.insert(crate::proxy::RESOLVED_HEADER, "x".repeat(500).parse().unwrap());
+        assert_eq!(client_ip(&h), "unbekannt");
+        h.insert(crate::proxy::RESOLVED_HEADER, "::ffff:1.2.3.4".parse().unwrap());
+        assert_eq!(client_ip(&h), "::ffff:1.2.3.4");
+        h.insert(crate::proxy::RESOLVED_HEADER, "203.0.113.5".parse().unwrap());
+        assert_eq!(client_ip(&h), "203.0.113.5");
+    }
+
+    /// Ein vom Client mitgeschickter interner Header und Proxy-Header ändern ohne Konfiguration nichts.
+    #[tokio::test]
+    async fn middleware_ersetzt_internen_header() {
+        use axum::extract::ConnectInfo;
+        let app = Router::new()
+            .route("/ip", get(|h: HeaderMap| async move { client_ip(&h) }))
+            .layer(axum::middleware::from_fn(resolve_client_ip));
+        let call = |peer: Option<&str>| {
+            let mut req = axum::http::Request::builder()
+                .uri("/ip")
+                .header(crate::proxy::RESOLVED_HEADER, "203.0.113.1")
+                .header("cf-connecting-ip", "203.0.113.2")
+                .header("x-forwarded-for", "203.0.113.3")
+                .body(Body::empty())
+                .unwrap();
+            if let Some(p) = peer {
+                req.extensions_mut().insert(ConnectInfo(p.parse::<std::net::SocketAddr>().unwrap()));
+            }
+            let app = app.clone();
+            async move {
+                use tower::ServiceExt;
+                let res = app.oneshot(req).await.unwrap();
+                String::from_utf8(axum::body::to_bytes(res.into_body(), 1024).await.unwrap().to_vec()).unwrap()
+            }
+        };
+        // Ohne TANDEM_TRUSTED_PROXIES (in Tests nicht gesetzt): Verbindungsadresse
+        assert_eq!(call(Some("198.51.100.9:4444")).await, "198.51.100.9");
+        assert_eq!(call(None).await, "unbekannt");
+    }
+
+    #[test]
     fn http_nur_plugin() {
         assert!(check_plugin(Some(V)).is_ok());
         assert!(check_plugin(None).is_err());
         assert!(check_plugin(Some("0.0.1")).is_err());
+    }
+}
+
+/// Trennen mit echten WebSockets.
+#[cfg(test)]
+mod kick_tests {
+    use super::*;
+    use crate::db::Store;
+    use tokio_tungstenite::tungstenite::Message as Msg;
+    use yrs::{Doc, Text, Transact, WriteTxn};
+
+    type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    struct Srv {
+        hub: Arc<Hub>,
+        url: String,
+        token: String,
+    }
+
+    async fn server() -> Srv {
+        let st = Store::open(std::path::Path::new(":memory:")).unwrap();
+        st.add_user("a", "A", None).unwrap();
+        st.add_space("sp", "Sp").unwrap();
+        st.set_member("sp", "a", "write").unwrap();
+        let token = st.issue_token("a", "d").unwrap();
+        let hub = Hub::new(st, Default::default());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", l.local_addr().unwrap());
+        let app = router(App::new(hub.clone(), std::env::temp_dir()));
+        tokio::spawn(async move { axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await });
+        Srv { hub, url, token }
+    }
+
+    fn var(out: &mut Vec<u8>, b: &[u8]) {
+        assert!(b.len() < 128 * 128);
+        if b.len() >= 128 {
+            out.push(b.len() as u8 | 128);
+            out.push((b.len() >> 7) as u8);
+        } else {
+            out.push(b.len() as u8);
+        }
+        out.extend_from_slice(b);
+    }
+
+    /// Verbinden und anmelden; liefert die Verbindung und die Antwort (WELCOME oder Fehler).
+    async fn connect(s: &Srv) -> (Ws, u64) {
+        let (mut ws, _) = tokio_tungstenite::connect_async(&s.url).await.unwrap();
+        let mut hello = vec![0, 1];
+        for f in [s.token.as_str(), "d", "test"] {
+            var(&mut hello, f.as_bytes());
+        }
+        ws.send(Msg::Binary(hello.into())).await.unwrap();
+        let Msg::Binary(b) = ws.next().await.unwrap().unwrap() else { panic!() };
+        (ws, codec::Reader::new(&b).var_uint().unwrap())
+    }
+
+    fn update() -> Vec<u8> {
+        let d = Doc::new();
+        let mut t = d.transact_mut();
+        t.get_or_insert_text("content").insert(&mut t, 0, "x");
+        t.encode_update_v1()
+    }
+
+    fn rows(s: &Srv) -> i64 {
+        s.hub.read(|st| st.update_count("sp/x")).unwrap()
+    }
+
+    async fn until(what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..1000 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("Zeit abgelaufen: {what}");
+    }
+
+    async fn send_update(ws: &mut Ws) -> bool {
+        ws.send(Msg::Binary(codec::sync("sp/x", codec::UPDATE, &update()).into())).await.is_ok()
+    }
+
+    /// Sperren wirkt sofort – auch bei einem Client, der das Schließen ignoriert und einfach weiterschreibt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoked_device_cannot_write() {
+        let s = server().await;
+        let (mut ws, welcome) = connect(&s).await;
+        assert_eq!(welcome, codec::WELCOME);
+        assert!(send_update(&mut ws).await);
+        until("erstes Update", || rows(&s) == 1).await;
+        let hash = sha256_hex(s.token.as_bytes());
+        s.hub.store.lock().unwrap().revoke(&hash).unwrap();
+        assert_eq!(s.hub.kick_where(|k| k.token == hash), 1);
+        for _ in 0..20 {
+            send_update(&mut ws).await; // liest nie, beantwortet das Schließen also nicht
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(rows(&s), 1, "nach der Sperre noch geschrieben");
+        until("Verbindung abgemeldet", || s.hub.status()["connections"] == 0).await;
+        assert_ne!(connect(&s).await.1, codec::WELCOME, "neu anmelden geht nicht mehr");
+    }
+
+    /// Nach einer Rechteänderung schließt der Server sauber (Close-Frame), und das Gerät kommt mit den neuen Rechten wieder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kicked_device_reconnects() {
+        let s = server().await;
+        let (mut ws, _) = connect(&s).await;
+        assert!(send_update(&mut ws).await);
+        until("erstes Update", || rows(&s) == 1).await;
+        s.hub.kick_where(|_| true);
+        let mut closed = false;
+        while let Some(Ok(m)) = ws.next().await {
+            closed |= matches!(m, Msg::Close(_));
+        }
+        assert!(closed, "ohne Close-Frame getrennt");
+        let (mut ws, welcome) = connect(&s).await;
+        assert_eq!(welcome, codec::WELCOME);
+        assert!(send_update(&mut ws).await);
+        until("Update nach dem Neuverbinden", || rows(&s) == 2).await;
+    }
+
+    /// Gesperrt zwischen Token-Prüfung und Eintrag in die Verbindungsliste: `kick_where` sah die Verbindung noch nicht.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoked_while_connecting() {
+        // Eigene Laufzeit: Die angehaltene Anmeldung blockiert dort einen Worker samt Netzwerk.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let s = rt.spawn(server()).await.unwrap();
+        // Hält die Anmeldung genau zwischen WELCOME und Eintrag an.
+        let hold = s.hub.hold_conns();
+        let (mut ws, welcome) = connect(&s).await;
+        assert_eq!(welcome, codec::WELCOME);
+        s.hub.store.lock().unwrap().revoke(&sha256_hex(s.token.as_bytes())).unwrap();
+        // `kick_where` fände hier niemanden.
+        drop(hold);
+        send_update(&mut ws).await;
+        let end = tokio::time::timeout(Duration::from_secs(3), async { while let Some(Ok(_)) = ws.next().await {} });
+        assert!(end.await.is_ok(), "nicht getrennt");
+        assert_eq!(rows(&s), 0, "gesperrt und trotzdem geschrieben");
+        rt.shutdown_background();
     }
 }

@@ -58,17 +58,21 @@ fn live(entries: Vec<Entry>) -> Vec<Entry> {
 
 /// Änderungszähler und gespeicherte Größe je Doc des Space.
 fn doc_stats(app: &App, space: &str) -> rusqlite::Result<HashMap<String, (i64, i64)>> {
-    let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-    let mut q = st.conn.prepare_cached("SELECT doc, seq, size FROM docs WHERE space = ?1")?;
-    let rows = q.query_map([space], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?;
-    rows.collect()
+    crate::hub::heavy(|| {
+        app.hub.read(|st| {
+            let mut q = st.conn.prepare_cached("SELECT doc, seq, size FROM docs WHERE space = ?1")?;
+            let rows = q.query_map([space], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?;
+            rows.collect()
+        })
+    })
 }
 
-fn rev_of(e: &Entry, stats: &HashMap<String, (i64, i64)>, space: &str) -> String {
+/// `stat`: (Änderungszähler, Größe) des Docs, falls es schon gespeichert ist
+fn rev_of(e: &Entry, stat: Option<(i64, i64)>) -> String {
     if e.kind == "blob" {
         return e.hash.clone().unwrap_or_default();
     }
-    stats.get(&format!("{space}/{}", e.id)).map(|(seq, _)| seq.to_string()).unwrap_or_else(|| "0".into())
+    stat.map(|(seq, _)| seq.to_string()).unwrap_or_else(|| "0".into())
 }
 
 /// `.ink`-Datei aus dem Ink-Doc – wie `encodeInkDoc` im Plugin (plugin/src/ink/inkDoc.ts): Kopf ohne `strokes`,
@@ -132,14 +136,12 @@ pub async fn files(State(app): State<App>, h: HeaderMap, Path(space): Path<Strin
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")).into_response(),
     };
     let files: Vec<FileInfo> = entries
-        .iter()
-        .map(|e| FileInfo {
-            id: e.id.clone(),
-            path: e.path.clone(),
-            kind: e.kind.clone(),
-            size: if e.kind == "blob" { e.size.unwrap_or(0.0) } else { stats.get(&format!("{space}/{}", e.id)).map(|(_, s)| *s as f64).unwrap_or(0.0) },
-            ts: e.ts,
-            rev: rev_of(e, &stats, &space),
+        .into_iter()
+        .map(|e| {
+            let stat = stats.get(&format!("{space}/{}", e.id)).copied();
+            let rev = rev_of(&e, stat);
+            let size = if e.kind == "blob" { e.size.unwrap_or(0.0) } else { stat.map(|(_, s)| s as f64).unwrap_or(0.0) };
+            FileInfo { id: e.id, path: e.path, kind: e.kind, size, ts: e.ts, rev }
         })
         .collect();
     axum::Json(serde_json::json!({ "files": files })).into_response()
@@ -152,17 +154,17 @@ pub async fn file(State(app): State<App>, h: HeaderMap, Path((space, id)): Path<
     if let Err(c) = require_role(&app, &h, &space, false) {
         return c.into_response();
     }
-    let entries = match app.hub.read_doc(&index_name(&space), vault::read_index) {
+    let entry = match app.hub.read_doc(&index_name(&space), |d| vault::read_entry(d, &id)) {
         Ok(e) => e,
         Err(crate::hub::HubError::E2ee) => return (StatusCode::CONFLICT, "Vault ist Ende-zu-Ende-verschlüsselt").into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")).into_response(),
     };
-    let Some(entry) = entries.into_iter().find(|e| e.id == id && !e.del) else {
+    let Some(entry) = entry.filter(|e| !e.del) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let stats = doc_stats(&app, &space).unwrap_or_default();
-    let rev = rev_of(&entry, &stats, &space);
     let name = format!("{space}/{id}");
+    let stat = app.hub.read(|st| st.doc_stat(&name)).ok().flatten();
+    let rev = rev_of(&entry, stat);
     // Anhänge (PDFs bis 100 MiB) werden gestreamt, nie ganz in den RAM geladen (mem_limit des Containers)
     let body: Body = match entry.kind.as_str() {
         "blob" => {
@@ -217,12 +219,18 @@ fn changes_event(seq: u64, docs: &[String], catchup: bool) -> Event {
 
 /// Nachholen seit `since`: Ereignisse (in Portionen) und die aktuelle Sequenz.
 fn catchup(app: &App, space: &str, since: u64) -> Result<(u64, Vec<Event>), String> {
-    let st = app.hub.store.lock().unwrap_or_else(|e| e.into_inner());
-    let seq = st.space_seq(space).map_err(|e| e.to_string())?;
-    // Leser ist „aus der Zukunft“ (Server-DB zurückgesetzt) → alles melden
-    let since = if since > seq { 0 } else { since };
-    let docs = doc_ids(space, &st.changed_since(space, since).map_err(|e| e.to_string())?);
-    drop(st);
+    let (seq, docs) = app
+        .hub
+        .read(|st| -> anyhow::Result<_> {
+            // Ein Lesestand für beide Abfragen
+            let _tx = st.conn.unchecked_transaction()?;
+            let seq = st.space_seq(space)?;
+            // Leser ist „aus der Zukunft“ (Server-DB zurückgesetzt) → alles melden
+            let since = if since > seq { 0 } else { since };
+            Ok((seq, st.changed_since(space, since)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let docs = doc_ids(space, &docs);
     let mut events: Vec<Event> = docs.chunks(CATCHUP_CHUNK).map(|c| changes_event(seq, c, true)).collect();
     if events.is_empty() {
         events.push(changes_event(seq, &[], true));
@@ -315,7 +323,7 @@ pub async fn changes(State(app): State<App>, h: HeaderMap, Path(space): Path<Str
         Ok(u) => u,
         Err(c) => return c.into_response(),
     };
-    let e2ee = app.hub.store.lock().unwrap_or_else(|e| e.into_inner()).space_e2ee(&space);
+    let e2ee = app.hub.read(|st| st.space_e2ee(&space));
     if matches!(e2ee, Ok(Some(_))) {
         return (StatusCode::CONFLICT, "Vault ist Ende-zu-Ende-verschlüsselt").into_response();
     }

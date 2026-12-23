@@ -338,6 +338,7 @@ function newer(a: Who, aLen: number, b: Who, bLen: number) {
 	return aLen > bLen;
 }
 
+// Einmal anlegen: `toLocaleString` baut den Formatierer sonst bei jedem Aufruf neu (je sichtbarem Blame-Block und Taste).
 const fmtDateShort = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit" });
 const fmtDateYear = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "2-digit" });
 const fmtDateTime = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -352,12 +353,15 @@ export function relativeTime(ts: number, now = Date.now()): string {
 	if (days === 1) return "gestern";
 	if (days < 7) return `vor ${days} Tagen`;
 	const d = new Date(ts);
+	// `format` wirft bei ungültigen Werten (fremde Daten), `toLocaleString` tat das nicht.
+	if (Number.isNaN(d.getTime())) return "?";
 	const sameYear = d.getFullYear() === new Date(now).getFullYear();
 	return (sameYear ? fmtDateShort : fmtDateYear).format(d);
 }
 
 export function formatTime(ts: number): string {
-	return fmtDateTime.format(ts);
+	const d = new Date(ts);
+	return Number.isNaN(d.getTime()) ? "?" : fmtDateTime.format(d);
 }
 
 /** Mehrzeiliger Hinweistext zu einer Herkunft (Tooltip). `you` = eigene Personen-ID. */

@@ -4,7 +4,7 @@
  * Kein Puffern während der Trennung: Nach dem Wiederverbinden synchronisieren die Abonnenten
  * über Step1/State-Vector neu (siehe DocSession.resubscribe).
  */
-import { decodeFrame, encodeFrame, Msg, PROTOCOL_VERSION, type Frame, type WelcomeInfo } from "./protocol";
+import { decodeFrame, encodeFrame, Msg, PROTOCOL_VERSION, SyncSub, type Frame, type WelcomeInfo } from "./protocol";
 
 /** `outdated`: Server lehnt diese Plugin-Version ab (muss genau zur Server-Version passen). */
 export type ConnStatus = "offline" | "connecting" | "online" | "unauthorized" | "outdated";
@@ -43,12 +43,17 @@ export class Connection {
 	private handlers = new Map<string, DocHandler>();
 	private statusListeners = new Set<(s: ConnStatus) => void>();
 	private changesListeners = new Set<(space: string, seq: number, docs: string[]) => void>();
+	private unclaimedListeners = new Set<(doc: string) => void>();
 	private errorListeners = new Set<(code: number, doc: string, msg: string) => void>();
 	private attempt = 0;
 	private reconnectTimer: number | null = null;
 	private pingTimer: number | null = null;
 	private pongTimer: number | null = null;
 	private stopped = true;
+	/** Wann zuletzt etwas vom Server kam (ms). */
+	lastReceived = 0;
+	/** Je gesendetem Ping, wer auf das Pong wartet (Antworten kommen in derselben Reihenfolge). */
+	private pongs: ((ok: boolean) => void)[] = [];
 
 	constructor(private opts: ConnectionOptions) {}
 
@@ -86,8 +91,10 @@ export class Connection {
 	register(doc: string, h: DocHandler) {
 		this.handlers.set(doc, h);
 	}
-	unregister(doc: string) {
-		this.handlers.delete(doc);
+	/** Platz räumen, sofern dort noch `h` steht. false: Inzwischen hat eine neue Session dieses Docs übernommen. */
+	unregister(doc: string, h: DocHandler): boolean {
+		if (this.handlers.get(doc) !== h) return false;
+		return this.handlers.delete(doc);
 	}
 
 	onStatus(fn: (s: ConnStatus) => void) {
@@ -98,6 +105,11 @@ export class Connection {
 		this.changesListeners.add(fn);
 		return () => this.changesListeners.delete(fn);
 	}
+	/** Inhalt für ein Doc, das hier niemand mehr abonniert hat (das Abmelden war noch unterwegs). */
+	onUnclaimed(fn: (doc: string) => void) {
+		this.unclaimedListeners.add(fn);
+		return () => this.unclaimedListeners.delete(fn);
+	}
 	onError(fn: (code: number, doc: string, msg: string) => void) {
 		this.errorListeners.add(fn);
 		return () => this.errorListeners.delete(fn);
@@ -107,6 +119,18 @@ export class Connection {
 		if (this.status !== "online" || !this.ws || this.ws.readyState !== 1) return false;
 		this.ws.send(encodeFrame(f) as Uint8Array<ArrayBuffer>);
 		return true;
+	}
+
+	/** true: Der Server hat alles bis hierhin Gesendete verarbeitet (er arbeitet Frames einer Verbindung der Reihe nach ab). */
+	roundtrip(timeout = 10000): Promise<boolean> {
+		return new Promise((ok) => {
+			if (!this.send({ type: Msg.Ping })) return ok(false);
+			const t = window.setTimeout(() => ok(false), timeout);
+			this.pongs.push((r) => {
+				window.clearTimeout(t);
+				ok(r);
+			});
+		});
 	}
 
 	private open() {
@@ -128,6 +152,7 @@ export class Connection {
 		};
 		ws.onmessage = (ev) => {
 			if (!(ev.data instanceof ArrayBuffer)) return;
+			this.lastReceived = Date.now();
 			let f: Frame;
 			try {
 				f = decodeFrame(new Uint8Array(ev.data));
@@ -159,7 +184,8 @@ export class Connection {
 				this.startPing();
 				break;
 			case Msg.Sync:
-				this.handlers.get(f.doc)?.onSync(f.sub, f.data);
+				if (this.handlers.has(f.doc)) this.handlers.get(f.doc)!.onSync(f.sub, f.data);
+				else if (f.sub !== SyncSub.Step1) this.unclaimed(f.doc);
 				break;
 			case Msg.Awareness:
 				this.handlers.get(f.doc)?.onAwareness(f.data);
@@ -168,7 +194,8 @@ export class Connection {
 				this.handlers.get(f.doc)?.onELog?.(f.total, f.rows);
 				break;
 			case Msg.EUpd:
-				this.handlers.get(f.doc)?.onEUpd?.(f.id, f.data);
+				if (this.handlers.has(f.doc)) this.handlers.get(f.doc)!.onEUpd?.(f.id, f.data);
+				else this.unclaimed(f.doc);
 				break;
 			case Msg.EAck:
 				this.handlers.get(f.doc)?.onEAck?.(f.id);
@@ -177,6 +204,7 @@ export class Connection {
 				for (const fn of this.changesListeners) fn(f.space, f.seq, f.docs);
 				break;
 			case Msg.Pong:
+				this.pongs.shift()?.(true);
 				if (this.pongTimer !== null) window.clearTimeout(this.pongTimer);
 				this.pongTimer = null;
 				break;
@@ -192,10 +220,15 @@ export class Connection {
 		}
 	}
 
+	private unclaimed(doc: string) {
+		for (const fn of this.unclaimedListeners) fn(doc);
+	}
+
 	private startPing() {
 		const every = this.opts.pingInterval ?? 25000;
 		this.pingTimer = window.setInterval(() => {
 			if (!this.send({ type: Msg.Ping })) return;
+			this.pongs.push(() => {});
 			if (this.pongTimer !== null) return;
 			this.pongTimer = window.setTimeout(() => {
 				// Halbtote Verbindung (z. B. WLAN-Wechsel): hart neu aufbauen.
@@ -225,6 +258,7 @@ export class Connection {
 	private setStatus(s: ConnStatus) {
 		if (this.status === s) return;
 		this.status = s;
+		if (s !== "online") for (const w of this.pongs.splice(0)) w(false);
 		for (const fn of this.statusListeners) fn(s);
 	}
 }

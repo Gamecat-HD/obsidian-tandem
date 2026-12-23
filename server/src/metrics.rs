@@ -126,8 +126,12 @@ impl Metrics {
         {
             w.proc.push(us.min(u32::MAX as u64) as u32);
         }
-        *w.users.entry(user.to_string()).or_default() += 1;
-        *w.spaces.entry(space.to_string()).or_default() += 1;
+        let count = |m: &mut HashMap<String, u64>, k: &str| match m.get_mut(k) {
+            Some(n) => *n += 1,
+            None => drop(m.insert(k.to_string(), 1)),
+        };
+        count(&mut w.users, user);
+        count(&mut w.spaces, space);
     }
 
     /// Minutentakt: Zähler abholen, Minute ablegen, Stunde fortschreiben. Liefert eine fertige Stunde

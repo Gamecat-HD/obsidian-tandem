@@ -52,7 +52,7 @@ export class VaultIndex {
 	private contestedPaths = new Set<string>();
 	/** docId → (Pfad, gelöscht), wie zuletzt eingetragen – zum Austragen bei Änderungen. */
 	private seen = new Map<string, { path: string; del: boolean }>();
-	/** Ordnerpfad → Zahl lebender Einträge darunter (spart linearen Scan bei Einzeldatei-Rename/-Delete). */
+	/** Ordnerpfad → Zahl lebender Einträge darunter (leere und unbekannte Ordner brauchen keinen Durchlauf). */
 	private dirCount = new Map<string, number>();
 
 	constructor(
@@ -185,11 +185,12 @@ export class VaultIndex {
 		this.files.set(id, { ...e, ...patch, ts: Date.now(), by: this.userId() });
 	}
 
-	rename(oldPath: string, newPath: string) {
+	/** `file`: Es ist sicher kein Ordner – die Suche nach Einträgen darunter (ganzer Index) entfällt. */
+	rename(oldPath: string, newPath: string, file = false) {
 		this.doc.transact(() => {
 			const id = this.byPath.get(oldPath);
 			if (id) this.update(id, { path: newPath });
-			if (!this.dirCount.has(oldPath)) return;
+			if (file || !this.dirCount.has(oldPath)) return;
 			// Ordner: alle lebenden Einträge darunter mitziehen.
 			const prefix = oldPath + "/";
 			const children: [string, string][] = [];
@@ -200,11 +201,11 @@ export class VaultIndex {
 		});
 	}
 
-	remove(path: string) {
+	remove(path: string, file = false) {
 		this.doc.transact(() => {
 			const id = this.byPath.get(path);
 			if (id) this.update(id, { del: true });
-			if (!this.dirCount.has(path)) return;
+			if (file || !this.dirCount.has(path)) return;
 			const prefix = path + "/";
 			const children: string[] = [];
 			for (const [p, ids] of this.claims) {

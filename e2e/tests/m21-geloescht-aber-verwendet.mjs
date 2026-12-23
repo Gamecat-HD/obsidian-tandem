@@ -24,7 +24,29 @@ const put = (h, path, text) =>
 		text,
 	);
 const exists = (h, path) => h.evaluate((p) => !!app.vault.getAbstractFileByPath(p), path);
-const trash = (h, path) => h.evaluate((p) => app.fileManager.trashFile(app.vault.getAbstractFileByPath(p)), path);
+// Nutzer-Löschen simulieren: trashFile versucht den System-Papierkorb (im Headless-Obsidian oft nicht verfügbar),
+// deshalb wie in m03/m05 auf app.vault.delete zurückfallen, wenn die Datei danach noch existiert.
+const trash = (h, path) =>
+	h.evaluate(async (p) => {
+		const f = app.vault.getAbstractFileByPath(p);
+		if (!f) return;
+		try {
+			await app.fileManager.trashFile(f);
+		} catch (e) {}
+		const rest = app.vault.getAbstractFileByPath(p);
+		if (!rest) return;
+		const del = async (f) => {
+			const isFolder = f.children !== undefined;
+			if (isFolder) for (const c of [...f.children]) await del(c);
+			try {
+				await app.vault.delete(f, true);
+			} catch (e) {
+				if (isFolder) await app.vault.adapter.rmdir(f.path, true);
+				else throw e;
+			}
+		};
+		await del(rest);
+	}, path);
 const notices = (h) => h.evaluate(() => [...document.querySelectorAll(".notice")].map((n) => n.textContent));
 const warnings = async (h) => (await notices(h)).filter((t) => t.includes("noch verwendet"));
 const clearNotices = (h) => h.evaluate(() => document.querySelectorAll(".notice").forEach((n) => n.remove()));

@@ -37,7 +37,7 @@ pub struct User {
     pub color: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SpaceRole {
     pub id: String,
     pub name: String,
@@ -53,6 +53,43 @@ pub const E2EE_PENDING: &str = "\"pending\"";
 
 pub struct Store {
     pub conn: Connection,
+    path: std::path::PathBuf,
+    /// Steht nach `conn`, wird also erst danach geschlossen.
+    checkpointer: Option<Checkpointer>,
+}
+
+/// Ab so vielen neuen WAL-Seiten wird in die Datenbankdatei übertragen (Vorgabe von SQLite).
+const CHECKPOINT_PAGES: i32 = 1000;
+/// Ab dieser Länge (32 MiB) überträgt zusätzlich der Schreiber selbst nach jedem Commit. Keine Obergrenze: Von vorn
+/// beginnt das WAL erst, wenn alles übertragen ist und niemand mehr darin liest. Unter Dauerlast wurden 70 MiB
+/// gemessen; während einer Sicherung (ein Lesestand über die ganze Dauer, bei `VACUUM INTO` unvermeidbar) wächst es
+/// um alles, was derweil geschrieben wird. Danach kürzt `journal_size_limit` die Datei wieder auf 32 MiB. Suche und
+/// Export lesen Doc für Doc und halten keinen Lesestand fest.
+const CHECKPOINT_MAX: i32 = 8 * CHECKPOINT_PAGES;
+
+/// Überträgt das WAL in einem eigenen Thread mit eigener Verbindung. Sonst tut es der Commit, der die Schwelle
+/// überschreitet – samt fsync, während alle anderen Schreiber warten.
+struct Checkpointer {
+    wake: Option<std::sync::mpsc::SyncSender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Checkpointer {
+    fn drop(&mut self) {
+        drop(self.wake.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Ergebnis von `auth_lookup`.
+pub struct Auth {
+    pub user: User,
+    /// Vault, an den das Gerät gebunden ist
+    pub space: Option<String>,
+    pub last_seen: Option<i64>,
+    pub hash: String,
 }
 
 /// Zeile aus `tokens` für die Verwaltungsansicht: (Kennung, Nutzer, Gerät, Vault, erstellt, zuletzt, gesperrt).
@@ -102,7 +139,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS metrics_hourly (ts INTEGER PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, user_id TEXT NOT NULL,
-                 ip TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);",
+                 ip TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS audit_action ON audit(action, id);",
         )?;
         // Migration 0.5: Ende-zu-Ende-Verschlüsselung pro Space (NULL = Klartext, sonst JSON).
         let has_e2ee: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('spaces') WHERE name = 'e2ee'", [], |r| r.get::<_, i64>(0))? > 0;
@@ -119,7 +157,78 @@ impl Store {
         if !has_service {
             conn.execute_batch("ALTER TABLE users ADD COLUMN service INTEGER NOT NULL DEFAULT 0")?;
         }
-        Ok(Self { conn })
+        // Migration 0.12: „Nur Passkey“ je Admin (kein TOTP als Ausweichweg) und Zeitpunkt der letzten
+        // Bestätigung je Sitzung (Anmeldung oder erneute Bestätigung für kritische Aktionen).
+        let has_passkey_only: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('admins') WHERE name = 'passkey_only'", [], |r| r.get::<_, i64>(0))? > 0;
+        if !has_passkey_only {
+            conn.execute_batch("ALTER TABLE admins ADD COLUMN passkey_only INTEGER NOT NULL DEFAULT 0")?;
+        }
+        let has_auth_at: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('admin_sessions') WHERE name = 'auth_at'", [], |r| r.get::<_, i64>(0))? > 0;
+        if !has_auth_at {
+            conn.execute_batch("ALTER TABLE admin_sessions ADD COLUMN auth_at INTEGER NOT NULL DEFAULT 0")?;
+        }
+        conn.set_prepared_statement_cache_capacity(64);
+        Ok(Self { conn, path: path.to_path_buf(), checkpointer: None })
+    }
+
+    /// Zusätzliche Verbindung nur zum Lesen (WAL: Leser und Schreiber behindern sich nicht).
+    /// None bei einer Datenbank im Speicher – die gibt es nur auf ihrer einen Verbindung.
+    pub fn reader_path(&self) -> Option<std::path::PathBuf> {
+        (self.path != Path::new(":memory:")).then(|| self.path.clone())
+    }
+
+    pub fn open_reader(path: &Path) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+        Ok(Self { conn, path: path.to_path_buf(), checkpointer: None })
+    }
+
+    /// Checkpoints in den Hintergrund verlegen (nur im laufenden Server). Schwelle und `synchronous` bleiben gleich.
+    pub fn checkpoint_in_background(&mut self) -> Result<()> {
+        use rusqlite::hooks::Wal;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+        let Some(path) = self.reader_path() else { return Ok(()) };
+        let conn = Connection::open(&path)?;
+        // Ein großes WAL (z. B. während einer Sicherung entstanden) nach dem Übertragen wieder kürzen.
+        self.conn.execute_batch("PRAGMA journal_size_limit=33554432;")?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA wal_autocheckpoint=0;")?;
+        let (wake, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        // Schon übertragene Seiten des laufenden WAL
+        let done = Arc::new(AtomicI32::new(0));
+        let d = done.clone();
+        let thread = std::thread::Builder::new().name("checkpoint".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                match conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get::<_, i32>(2)) {
+                    Ok(n) => d.store(n, Relaxed),
+                    Err(e) => tracing::warn!("Checkpoint fehlgeschlagen: {e}"),
+                }
+            }
+        })?;
+        let w = wake.clone();
+        self.conn.wal_hook(Some(move |wal: &mut Wal, pages: i32| {
+            let d = done.load(Relaxed);
+            // Weniger Seiten als übertragen: Das WAL hat von vorn begonnen.
+            let d = if pages < d {
+                done.store(0, Relaxed);
+                0
+            } else {
+                d
+            };
+            if pages >= CHECKPOINT_MAX {
+                // Ein Fehler hier (z. B. der Hintergrund ist gerade dran) darf den schon erfolgten Commit nicht als
+                // gescheitert melden.
+                if let Err(e) = wal.checkpoint() {
+                    tracing::debug!("Checkpoint verschoben: {e}");
+                }
+            } else if pages - d >= CHECKPOINT_PAGES {
+                let _ = w.try_send(());
+            }
+            Ok(())
+        }))?;
+        self.checkpointer = Some(Checkpointer { wake: Some(wake), thread: Some(thread) });
+        Ok(())
     }
 
     // ── Nutzer & Spaces ──────────────────────────────────────────────
@@ -222,6 +331,20 @@ impl Store {
         Ok(())
     }
 
+    /// Vaults, die ein Gerät gerade sieht – wie bei der Anmeldung: gebunden nur seinen, sonst alle der Person.
+    /// None: Token ungültig oder gesperrt, oder es gehört einem Dienst.
+    pub fn device_spaces(&self, token: &str) -> Result<Option<Vec<SpaceRole>>> {
+        let Some(a) = self.auth_lookup(token)? else { return Ok(None) };
+        if self.is_service(&a.user.id)? {
+            return Ok(None);
+        }
+        let mut v = self.spaces_of(&a.user.id)?;
+        if let Some(b) = &a.space {
+            v.retain(|s| &s.id == b);
+        }
+        Ok(Some(v))
+    }
+
     pub fn spaces_of(&self, user: &str) -> Result<Vec<SpaceRole>> {
         let mut st = self.conn.prepare(
             "SELECT s.id, s.name, m.role, s.e2ee FROM members m JOIN spaces s ON s.id = m.space WHERE m.user_id = ?1 ORDER BY s.id",
@@ -239,7 +362,7 @@ impl Store {
 
     /// Roh-JSON der E2EE-Einstellung eines Space (None = Klartext).
     pub fn space_e2ee(&self, space: &str) -> Result<Option<String>> {
-        Ok(self.conn.query_row("SELECT e2ee FROM spaces WHERE id = ?1", [space], |r| r.get(0)).optional()?.flatten())
+        Ok(self.conn.prepare_cached("SELECT e2ee FROM spaces WHERE id = ?1")?.query_row([space], |r| r.get(0)).optional()?.flatten())
     }
 
     /// Hat der Space noch keinerlei Inhalt (keine Docs, keine Anhänge)?
@@ -342,18 +465,28 @@ impl Store {
     }
 
     /// Token prüfen → Person und der Vault, an den das Gerät gebunden ist (None = noch keiner).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn auth(&self, token: &str) -> Result<Option<(User, Option<String>)>> {
+        let Some(a) = self.auth_lookup(token)? else { return Ok(None) };
+        self.touch_tokens(std::iter::once(&a.hash))?;
+        Ok(Some((a.user, a.space)))
+    }
+
+    /// Token nur nachsehen (Leseverbindung); „zuletzt gesehen“ schreibt der Aufrufer (`Hub::auth`).
+    pub fn auth_lookup(&self, token: &str) -> Result<Option<Auth>> {
         if token.is_empty() || token.len() > 256 {
             return Ok(None);
         }
         let hash = sha256_hex(token.as_bytes());
-        let row: Option<(String, Option<String>)> = self
+        Ok(self
             .conn
-            .query_row("SELECT user_id, space FROM tokens WHERE hash = ?1 AND revoked = 0", [&hash], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let Some((uid, space)) = row else { return Ok(None) };
-        self.conn.execute("UPDATE tokens SET last_seen = ?1 WHERE hash = ?2", params![now(), hash])?;
-        Ok(self.user(&uid)?.map(|u| (u, space)))
+            .prepare_cached(
+                "SELECT u.id, u.name, u.color, t.space, t.last_seen FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.hash = ?1 AND t.revoked = 0",
+            )?
+            .query_row([&hash], |r| {
+                Ok(Auth { user: User { id: r.get(0)?, name: r.get(1)?, color: r.get(2)? }, space: r.get(3)?, last_seen: r.get(4)?, hash: hash.clone() })
+            })
+            .optional()?)
     }
 
     /// Noch ungebundenes Gerät an einen Vault binden. Liefert die danach gültige Bindung.
@@ -418,23 +551,32 @@ impl Store {
     }
 
     /// Update speichern, Sequenznummer des Space erhöhen. Liefert die neue Sequenz.
+    #[cfg(test)]
     pub fn append_update(&mut self, space: &str, doc: &str, data: &[u8]) -> Result<u64> {
-        Ok(self.append_update_id(space, doc, data)?.1)
+        let e2ee = self.space_e2ee(space)?.is_some();
+        Ok(self.append_update_id(space, doc, data, e2ee)?.1)
     }
 
-    /// Wie `append_update`, liefert (Zeilen-ID, Sequenz).
-    pub fn append_update_id(&mut self, space: &str, doc: &str, data: &[u8]) -> Result<(u64, u64)> {
+    /// Wie `append_update`, liefert (Zeilen-ID, Sequenz). `e2ee`: `data` ist Chiffretext – passt das nicht (mehr) zum
+    /// Space, wird nichts gespeichert (ein Raum kann noch aus der Zeit vor dem Umstellen geladen sein).
+    pub fn append_update_id(&mut self, space: &str, doc: &str, data: &[u8], e2ee: bool) -> Result<(u64, u64)> {
         let tx = self.conn.transaction()?;
         let ts = now();
-        tx.execute("INSERT INTO updates (doc, data, ts) VALUES (?1, ?2, ?3)", params![doc, data, ts])?;
+        tx.prepare_cached("INSERT INTO updates (doc, data, ts) VALUES (?1, ?2, ?3)")?.execute(params![doc, data, ts])?;
         let id = tx.last_insert_rowid();
-        tx.execute("UPDATE spaces SET seq = seq + 1 WHERE id = ?1", [space])?;
-        let seq: i64 = tx.query_row("SELECT seq FROM spaces WHERE id = ?1", [space], |r| r.get(0))?;
-        tx.execute(
+        // Zwei Anweisungen statt RETURNING: Dafür legt SQLite jedes Mal eine flüchtige Tabelle an (mit musl +35 % CPU je Update).
+        tx.prepare_cached("UPDATE spaces SET seq = seq + 1 WHERE id = ?1")?.execute([space])?;
+        // Gibt es den Space nicht (mehr), liefert das keine Zeile → Fehler, nichts wird gespeichert.
+        let (seq, is_e2ee): (i64, bool) =
+            tx.prepare_cached("SELECT seq, e2ee IS NOT NULL FROM spaces WHERE id = ?1")?.query_row([space], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if is_e2ee != e2ee {
+            bail!("Verschlüsselung von {space} wurde inzwischen umgestellt");
+        }
+        tx.prepare_cached(
             "INSERT INTO docs (doc, space, seq, updated, size) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(doc) DO UPDATE SET seq = excluded.seq, updated = excluded.updated, size = docs.size + excluded.size",
-            params![doc, space, seq, ts, data.len() as i64],
-        )?;
+        )?
+        .execute(params![doc, space, seq, ts, data.len() as i64])?;
         tx.commit()?;
         Ok((id as u64, seq as u64))
     }
@@ -459,20 +601,25 @@ impl Store {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn update_count(&self, doc: &str) -> Result<i64> {
-        Ok(self.conn.query_row("SELECT COUNT(*) FROM updates WHERE doc = ?1", [doc], |r| r.get(0))?)
+        Ok(self.conn.prepare_cached("SELECT COUNT(*) FROM updates WHERE doc = ?1")?.query_row([doc], |r| r.get(0))?)
     }
 
     /// Alle Updates eines Docs durch ein verdichtetes ersetzen (nur Updates bis `max_id`).
-    pub fn compact(&mut self, doc: &str, merged: &[u8]) -> Result<()> {
+    /// false: Es gibt keine (mehr), dann wird auch nichts angelegt.
+    pub fn compact(&mut self, doc: &str, merged: &[u8]) -> Result<bool> {
         let tx = self.conn.transaction()?;
-        let max_id: Option<i64> = tx.query_row("SELECT MAX(id) FROM updates WHERE doc = ?1", [doc], |r| r.get(0))?;
+        let max_id: Option<i64> = tx.prepare_cached("SELECT MAX(id) FROM updates WHERE doc = ?1")?.query_row([doc], |r| r.get(0))?;
         if let Some(max_id) = max_id {
-            tx.execute("DELETE FROM updates WHERE doc = ?1 AND id <= ?2", params![doc, max_id])?;
-            tx.execute("INSERT INTO updates (doc, data, ts) VALUES (?1, ?2, ?3)", params![doc, merged, now()])?;
-            tx.execute("UPDATE docs SET size = ?2 WHERE doc = ?1", params![doc, merged.len() as i64])?;
+            tx.prepare_cached("DELETE FROM updates WHERE doc = ?1 AND id <= ?2")?.execute(params![doc, max_id])?;
+            tx.prepare_cached("INSERT INTO updates (doc, data, ts) VALUES (?1, ?2, ?3)")?.execute(params![doc, merged, now()])?;
+            tx.prepare_cached("UPDATE docs SET size = ?2 WHERE doc = ?1")?.execute(params![doc, merged.len() as i64])?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(max_id.is_some())
+    }
+
+    pub fn space_exists(&self, space: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT 1 FROM spaces WHERE id = ?1", [space], |_| Ok(())).optional()?.is_some())
     }
 
     pub fn space_seq(&self, space: &str) -> Result<u64> {
@@ -489,7 +636,7 @@ impl Store {
     // ── Snapshots (Versionsgeschichte) ────────────────────────────────
 
     pub fn last_snapshot_ts(&self, doc: &str) -> Result<Option<i64>> {
-        Ok(self.conn.query_row("SELECT MAX(ts) FROM snapshots WHERE doc = ?1", [doc], |r| r.get(0))?)
+        Ok(self.conn.prepare_cached("SELECT MAX(ts) FROM snapshots WHERE doc = ?1")?.query_row([doc], |r| r.get(0))?)
     }
 
     pub fn add_snapshot(&self, doc: &str, ts: i64, data: &[u8]) -> Result<()> {
@@ -552,12 +699,26 @@ impl Store {
         }))
     }
 
+    /// Konsistente Kopie nach `to`. Unter diesem Namen erscheint sie erst, wenn sie vollständig auf der Platte liegt;
+    /// bis dahin (und nach einem Absturz) gibt es nur eine `.tmp`-Datei daneben.
     pub fn backup(&self, to: &Path) -> Result<()> {
         if to.exists() {
             bail!("{} existiert schon", to.display());
         }
-        self.conn.execute("VACUUM INTO ?1", [to.to_string_lossy()])?;
-        Ok(())
+        let dir = to.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let tmp = dir.join(format!("{}{}.tmp", crate::backup::TMP_PREFIX, random_token(8)));
+        let res = (|| {
+            self.conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
+            std::fs::File::open(&tmp)?.sync_all()?;
+            std::fs::rename(&tmp, to)?;
+            std::fs::File::open(dir)?.sync_all()?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp.with_extension("tmp-journal"));
+        }
+        res
     }
 
     /// Mitglieder eines Space mit ihren (nicht gesperrten) Geräten dieses Space.
@@ -581,7 +742,8 @@ impl Store {
     pub fn role(&self, space: &str, user: &str) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row("SELECT role FROM members WHERE space = ?1 AND user_id = ?2", params![space, user], |r| r.get(0))
+            .prepare_cached("SELECT role FROM members WHERE space = ?1 AND user_id = ?2")?
+            .query_row(params![space, user], |r| r.get(0))
             .optional()?)
     }
 }
@@ -602,7 +764,31 @@ pub struct AdminCred {
     pub totp_secret: String,
     pub totp_last: i64,
     pub locked_until: i64,
+    /// „Nur Passkey“: zweiter Faktor nur per Passkey (wirkt nur, solange ein Passkey existiert).
+    pub passkey_only: bool,
 }
+
+/// Ergebnis von `remove_passkey`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PasskeyRemoval {
+    Removed,
+    NotFound,
+    /// Letzter Passkey bei eingeschaltetem „Nur Passkey“ – wird nicht entfernt (sonst Aussperrung).
+    LastWithPasskeyOnly,
+}
+
+/// Angemeldete Sitzung: Person, Kennung (erste 12 Zeichen des Hashes), Ablauf, letzte Bestätigung.
+pub struct SessionInfo {
+    pub user: User,
+    pub sid: String,
+    pub expires: i64,
+    pub auth_at: i64,
+}
+
+/// Audit-Log: Fehlversuche (`login.failed`) und übrige Einträge werden getrennt begrenzt.
+pub const AUDIT_FAILED: &str = "login.failed";
+pub const AUDIT_MAX_FAILED: i64 = 1000;
+pub const AUDIT_MAX: i64 = 5000;
 
 /// Sitzungsdauer: Leerlauf bzw. absolut (Sekunden).
 pub const SESSION_IDLE: i64 = 30 * 60;
@@ -666,12 +852,13 @@ impl Store {
         tx.execute(
             "INSERT INTO admins (user_id, pw_hash, totp_secret, totp_last, created, last_login) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT(user_id) DO UPDATE SET pw_hash = excluded.pw_hash, totp_secret = excluded.totp_secret,
-                 totp_last = excluded.totp_last, failed = 0, locked_until = 0, last_login = excluded.last_login",
+                 totp_last = excluded.totp_last, failed = 0, locked_until = 0, passkey_only = 0, last_login = excluded.last_login",
             params![user, pw, secret, totp_step, now()],
         )?;
         tx.execute("DELETE FROM admin_setup WHERE hash = ?1", [&h])?;
         tx.execute("DELETE FROM admin_sessions WHERE user_id = ?1", [&user])?;
-        // Neu einrichten = sauberer Neuanfang: alte Passkeys (evtl. auf verlorenem Gerät) gelten nicht mehr.
+        // Neu einrichten = sauberer Neuanfang: alte Passkeys (evtl. auf verlorenem Gerät) gelten nicht mehr,
+        // „Nur Passkey“ ist aus (Notfallweg, falls der letzte Passkey verloren ist).
         tx.execute("DELETE FROM admin_passkeys WHERE user_id = ?1", [&user])?;
         tx.commit()?;
         Ok(user)
@@ -681,7 +868,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT user_id, pw_hash, totp_secret, totp_last, locked_until FROM admins WHERE user_id = ?1",
+                "SELECT user_id, pw_hash, totp_secret, totp_last, locked_until, passkey_only FROM admins WHERE user_id = ?1",
                 [user],
                 |r| {
                     Ok(AdminCred {
@@ -690,13 +877,16 @@ impl Store {
                         totp_secret: r.get(2)?,
                         totp_last: r.get(3)?,
                         locked_until: r.get(4)?,
+                        passkey_only: r.get::<_, i64>(5)? != 0,
                     })
                 },
             )
             .optional()?)
     }
 
-    /// Fehlversuch: ab 5 Fehlern Sperre, die sich mit jedem weiteren Fünferblock verdoppelt (max. 24 h).
+    /// Fehlversuch beim **zweiten Faktor** (Code/Passkey – erst nach richtigem Passwort möglich):
+    /// ab 5 Fehlern Sperre, die sich mit jedem weiteren Fünferblock verdoppelt (max. 24 h).
+    /// Falsche Passwörter sperren nicht, sie bremsen nur (admin.rs, `brake`).
     pub fn admin_login_failed(&self, user: &str) -> Result<()> {
         let failed: i64 = self.conn.query_row("UPDATE admins SET failed = failed + 1 WHERE user_id = ?1 RETURNING failed", [user], |r| r.get(0))?;
         if failed % 5 == 0 {
@@ -715,6 +905,32 @@ impl Store {
                 params![user, step, now()],
             )?,
             None => self.conn.execute("UPDATE admins SET failed = 0, locked_until = 0, last_login = ?2 WHERE user_id = ?1", params![user, now()])?,
+        };
+        Ok(n == 1)
+    }
+
+    /// Erfolgreiche erneute Bestätigung (Sitzung besteht schon): wie `admin_login_ok`, aber ohne
+    /// `last_login`. Mit TOTP-Schritt nur, wenn dieser Code noch unbenutzt ist.
+    pub fn admin_reauth_ok(&self, user: &str, totp_step: Option<i64>) -> Result<bool> {
+        let n = match totp_step {
+            Some(step) => self.conn.execute(
+                "UPDATE admins SET failed = 0, locked_until = 0, totp_last = ?2 WHERE user_id = ?1 AND totp_last < ?2",
+                params![user, step],
+            )?,
+            None => self.conn.execute("UPDATE admins SET failed = 0, locked_until = 0 WHERE user_id = ?1", [user])?,
+        };
+        Ok(n == 1)
+    }
+
+    /// „Nur Passkey“ schalten. Einschalten nur mit mindestens einem Passkey (sonst false).
+    pub fn set_passkey_only(&self, user: &str, on: bool) -> Result<bool> {
+        let n = if on {
+            self.conn.execute(
+                "UPDATE admins SET passkey_only = 1 WHERE user_id = ?1 AND EXISTS (SELECT 1 FROM admin_passkeys WHERE user_id = ?1)",
+                [user],
+            )?
+        } else {
+            self.conn.execute("UPDATE admins SET passkey_only = 0 WHERE user_id = ?1", [user])?
         };
         Ok(n == 1)
     }
@@ -751,8 +967,19 @@ impl Store {
         Ok(())
     }
 
-    pub fn remove_passkey(&self, user: &str, id: &str) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM admin_passkeys WHERE user_id = ?1 AND id = ?2", params![user, id])? > 0)
+    /// Passkey entfernen – nicht den letzten, solange „Nur Passkey“ an ist (eine Anweisung, also ohne
+    /// Wettlauf zwischen Prüfen und Löschen).
+    pub fn remove_passkey(&self, user: &str, id: &str) -> Result<PasskeyRemoval> {
+        let n = self.conn.execute(
+            "DELETE FROM admin_passkeys WHERE user_id = ?1 AND id = ?2
+               AND (COALESCE((SELECT passkey_only FROM admins WHERE user_id = ?1), 0) = 0
+                    OR (SELECT COUNT(*) FROM admin_passkeys WHERE user_id = ?1) > 1)",
+            params![user, id],
+        )?;
+        if n > 0 {
+            return Ok(PasskeyRemoval::Removed);
+        }
+        Ok(if self.passkey(user, id)?.is_some() { PasskeyRemoval::LastWithPasskeyOnly } else { PasskeyRemoval::NotFound })
     }
 
     pub fn admins(&self) -> Result<Vec<(String, i64, Option<i64>)>> {
@@ -772,29 +999,28 @@ impl Store {
         self.conn.execute("DELETE FROM admin_sessions WHERE last_seen < ?1 OR created < ?2", params![t - SESSION_IDLE, t - SESSION_MAX])?;
         let agent: String = agent.chars().take(160).collect();
         self.conn.execute(
-            "INSERT INTO admin_sessions (hash, user_id, created, last_seen, ip, agent) VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
+            "INSERT INTO admin_sessions (hash, user_id, created, last_seen, ip, agent, auth_at) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?3)",
             params![sha256_hex(token.as_bytes()), user, t, ip, agent],
         )?;
         Ok(token)
     }
 
-    /// Sitzung prüfen (und Leerlauf-Zähler zurücksetzen). Liefert (Nutzer, Sitzungs-Kennung, Ablauf).
-    /// Nur wer weiterhin Admin ist, kommt durch.
-    pub fn session(&self, token: &str) -> Result<Option<(User, String, i64)>> {
+    /// Sitzung prüfen (und Leerlauf-Zähler zurücksetzen). Nur wer weiterhin Admin ist, kommt durch.
+    pub fn session(&self, token: &str) -> Result<Option<SessionInfo>> {
         if token.len() != 64 {
             return Ok(None);
         }
         let h = sha256_hex(token.as_bytes());
         let t = now();
-        let row: Option<(String, i64, i64)> = self
+        let row: Option<(String, i64, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT s.user_id, s.created, s.last_seen FROM admin_sessions s JOIN admins a ON a.user_id = s.user_id WHERE s.hash = ?1",
+                "SELECT s.user_id, s.created, s.last_seen, s.auth_at FROM admin_sessions s JOIN admins a ON a.user_id = s.user_id WHERE s.hash = ?1",
                 [&h],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((uid, created, last)) = row else { return Ok(None) };
+        let Some((uid, created, last, auth_at)) = row else { return Ok(None) };
         if last < t - SESSION_IDLE || created < t - SESSION_MAX {
             self.conn.execute("DELETE FROM admin_sessions WHERE hash = ?1", [&h])?;
             return Ok(None);
@@ -803,7 +1029,13 @@ impl Store {
             self.conn.execute("UPDATE admin_sessions SET last_seen = ?2 WHERE hash = ?1", params![h, t])?;
         }
         let expires = (t + SESSION_IDLE).min(created + SESSION_MAX);
-        Ok(self.user(&uid)?.map(|u| (u, h[..12].to_string(), expires)))
+        Ok(self.user(&uid)?.map(|user| SessionInfo { user, sid: h[..12].to_string(), expires, auth_at }))
+    }
+
+    /// Sitzung als gerade bestätigt markieren (erneute Bestätigung für kritische Aktionen).
+    pub fn confirm_session(&self, token: &str) -> Result<()> {
+        self.conn.execute("UPDATE admin_sessions SET auth_at = ?2 WHERE hash = ?1", params![sha256_hex(token.as_bytes()), now()])?;
+        Ok(())
     }
 
     pub fn delete_session(&self, token: &str) -> Result<()> {
@@ -839,8 +1071,19 @@ impl Store {
             "INSERT INTO audit (ts, user_id, ip, action, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![now(), user, ip, action, detail],
         );
-        // Protokoll begrenzen
-        let _ = self.conn.execute("DELETE FROM audit WHERE id <= (SELECT MAX(id) FROM audit) - 5000", []);
+        // Protokoll begrenzen – Fehlversuche getrennt: Wer ohne Anmeldung viele Fehlversuche erzeugt,
+        // verdrängt nur ältere Fehlversuche, nie die Spuren echter Admin-Aktionen.
+        let _ = if action == AUDIT_FAILED {
+            self.conn.execute(
+                "DELETE FROM audit WHERE action = ?1 AND id <= (SELECT id FROM audit WHERE action = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                params![AUDIT_FAILED, AUDIT_MAX_FAILED],
+            )
+        } else {
+            self.conn.execute(
+                "DELETE FROM audit WHERE action != ?1 AND id <= (SELECT id FROM audit WHERE action != ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                params![AUDIT_FAILED, AUDIT_MAX],
+            )
+        };
     }
 
     pub fn audit_log(&self, before: Option<i64>, limit: i64, f: &AuditFilter) -> Result<Vec<serde_json::Value>> {
@@ -1011,6 +1254,11 @@ impl Store {
             .collect())
     }
 
+    /// Änderungszähler und gespeicherte Größe eines Docs.
+    pub fn doc_stat(&self, doc: &str) -> Result<Option<(i64, i64)>> {
+        Ok(self.conn.prepare_cached("SELECT seq, size FROM docs WHERE doc = ?1")?.query_row([doc], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+    }
+
     /// Zuletzt geänderte Docs (ohne Index): (space, doc, updated).
     pub fn recent_docs(&self, limit: i64) -> Result<Vec<(String, String, i64)>> {
         let mut st = self.conn.prepare("SELECT space, doc, updated FROM docs WHERE substr(doc, -7) != '/_index' ORDER BY updated DESC LIMIT ?1")?;
@@ -1077,6 +1325,29 @@ mod tests {
 
     fn mem() -> Store {
         Store::open(Path::new(":memory:")).unwrap()
+    }
+
+    /// L2: Fehlversuche verdrängen nie die übrigen Einträge, beide Teile sind getrennt begrenzt.
+    #[test]
+    fn audit_getrennt_begrenzt() {
+        let s = mem();
+        for i in 0..20 {
+            s.audit("admin", "1.2.3.4", "user.add", &format!("u{i}"));
+        }
+        for i in 0..(AUDIT_MAX_FAILED + 50) {
+            s.audit("admin", "6.6.6.6", AUDIT_FAILED, &format!("f{i}"));
+        }
+        let count = |sql: &str| s.conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM audit WHERE action = 'login.failed'"), AUDIT_MAX_FAILED);
+        assert_eq!(count("SELECT COUNT(*) FROM audit WHERE action != 'login.failed'"), 20, "Admin-Aktionen bleiben erhalten");
+        // Die neuesten Fehlversuche bleiben
+        let last: String = s.conn.query_row("SELECT detail FROM audit ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(last, format!("f{}", AUDIT_MAX_FAILED + 49));
+        for i in 0..(AUDIT_MAX + 10) {
+            s.audit("admin", "1.2.3.4", "file.edit", &format!("e{i}"));
+        }
+        assert_eq!(count("SELECT COUNT(*) FROM audit WHERE action != 'login.failed'"), AUDIT_MAX);
+        assert_eq!(count("SELECT COUNT(*) FROM audit WHERE action = 'login.failed'"), AUDIT_MAX_FAILED, "Fehlversuche unberührt");
     }
 
     #[test]

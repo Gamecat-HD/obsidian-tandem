@@ -235,28 +235,36 @@ try {
 		await br.evaluate(post("/setup/finish", { code, totp: totp(s.secret) }));
 		// Die Seite hat vor der Anmeldung schon die Anmeldemaske gerendert → neu laden
 		await br.cdp.send("Page.reload");
-		await sleep(900);
+		const waitAdmin = (title, sel) =>
+			waitFor(() => br.evaluate(`(() => {
+				const h = document.querySelector("#main .page-head h1");
+				return ${title ? `!!h && h.textContent.trim() === ${JSON.stringify(title)} && ` : ""}!!document.querySelector(${JSON.stringify(sel)});
+			})()`), { what: `Admin-Seite ${title ?? sel}` });
+		// Auf WASM-Start und Anmeldung warten, bevor die API genutzt wird.
+		await waitAdmin("Übersicht", "#main .overview .card.state");
 		const api = (m, p, body) =>
 			br.evaluate(`fetch("/admin/api${p}", { method: "${m}", headers: { "Content-Type": "application/json", "X-Tandem-Admin": "1" }${body ? `, body: ${JSON.stringify(JSON.stringify(body))}` : ""} }).then((r) => r.json())`);
 		await api("POST", "/backups", { label: "vor der Abgabe" });
 
 		await br.go(`${base}/admin/#/`);
-		await sleep(600);
+		await waitAdmin("Übersicht", "#main .overview .card.state");
 		await br.shot("admin-overview.png");
 
 		const files = await api("GET", "/spaces/gruppe/files");
 		const list = Array.isArray(files) ? files : (files.files ?? files.entries ?? []);
 		const entry = list.find((f) => f.path === doc);
 		await br.go(`${base}/admin/#/vault/gruppe/${encodeURIComponent(entry?.id ?? "")}`);
-		await sleep(900);
+		await waitAdmin(null, "#main .vault #vault-editor-ta");
 		await br.shot("admin-vault.png");
 
 		await br.go(`${base}/admin/#/users`);
+		await waitAdmin("Personen", "#main .people .person");
 		await br.shot("admin-users.png");
 		await br.go(`${base}/admin/#/stats`);
-		await sleep(600);
+		await waitAdmin("Statistik", "#main .kpi-groups");
 		await br.shot("admin-stats.png");
 		await br.go(`${base}/admin/#/backups`);
+		await waitAdmin("Sicherungen", "#main .bk-row:not(.head)");
 		await br.shot("admin-backups.png");
 	} finally {
 		await br.close();

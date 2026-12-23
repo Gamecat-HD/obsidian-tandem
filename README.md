@@ -42,7 +42,7 @@ Self-hosted LiveSync synchronisiert Dateien über CouchDB. Das funktioniert, abe
 | 🕓 **Verlauf & Sicherungen** | Versionsgeschichte je Notiz, tägliche Server-Sicherung, Vault-Kopie vor dem ersten Abgleich |
 | 🔐 **Rechte** | Besitzer / Schreiben / Nur-Lesen, Einladungscodes, einzeln sperrbare Geräte |
 | 🔒 **Ende-zu-Ende-verschlüsselt** (pro Vault) | Notizen, Dateinamen, Anhänge und Cursor verlassen die Geräte nur verschlüsselt, der Server sieht nur Chiffretext. [Details](docs/E2EE.md) |
-| 🛠️ **Admin-Oberfläche** | Vaults durchsuchen und bearbeiten, Personen, Geräte, Sicherungen, Statistik. Passwort + Code oder Passkey |
+| 🛠️ **Admin-Oberfläche** | Vaults durchsuchen und bearbeiten, Personen, Geräte, Sicherungen, Statistik. Rust/WASM mit Lumivy. Passwort + Code oder Passkey |
 | ⬆️ **Updates** | Knopf in den Einstellungen: lädt die neueste Version aus den GitHub-Releases (mit Prüfsummen) |
 
 ## Screenshots
@@ -122,6 +122,7 @@ Jede Notiz ist ein eigenes Yjs-Dokument, der Dateibaum ein weiteres. Änderungen
 
 ```bash
 cd plugin && npm ci && npm run build && npm test      # Plugin (TypeScript, esbuild, vitest)
+server/admin-ui/build.sh                              # Admin-Oberfläche (Rust/WASM mit Lumivy; braucht wasm32-unknown-unknown und wasm-bindgen-cli 0.2.130)
 cd server && cargo test && ./build-static.sh           # Server (statischer musl-Binary)
 TANDEM_SERVER=rust node e2e/run.mjs                    # E2E: echte Obsidian-Instanzen (headless) + Server
 node e2e/bench.mjs 0                                   # Latenz-Benchmark
@@ -134,7 +135,7 @@ Die E2E-Tests starten isolierte, headless Obsidian-Instanzen (eigenes Profil, We
 | Ordner | Inhalt |
 |---|---|
 | `plugin/` | Obsidian-Plugin (TypeScript, Yjs, y-codemirror.next) |
-| `server/` | `tandem-server` (Rust, yrs, axum, SQLite), `server/admin-ui/` = Admin-Oberfläche |
+| `server/` | `tandem-server` (Rust, yrs, axum, SQLite), `server/admin-ui/` = Admin-Oberfläche (Rust/WASM mit Lumivy) |
 | `protocol/` | Drahtformat, Testvektoren, Referenz-Server, Lasttest |
 | `deploy/` | Dockerfiles, Compose-Vorlage, Deploy-Skripte (Portainer-API) |
 | `e2e/` | Tests, Benchmark und Screenshots mit echten Obsidian-Instanzen |
